@@ -119,6 +119,11 @@ function buildRows(snap: Snapshot, B: ModelParams): BoardRow[] {
     const base = Math.exp(B.intercept + B.tvl_exponent * Math.log(Math.max(p.tvl_usd, 1)));
     const horiz = horizonMultiplier(p, snap.as_of, !trading);
     const implied = impliedValue(p, snap.as_of, !trading, B);
+    // The row carries a whole number of dollars. The fitted value stays at full
+    // precision for the model's own use (base/horizon terms below read it directly);
+    // only the field written into the row is rounded to the nearest integer, which is
+    // what the site's gate requires. Floored at 1 so it can never be zero or negative.
+    const impliedWhole = Math.max(1, Math.round(implied));
     const od: OddsResult = trading
       ? { odds: 1, peers: 0, peers_launched: 0, peer_key: 'n/a', rule: 'already trading: the token exists' }
       : tokenOdds(p, snap.protocols, snap.as_of);
@@ -134,7 +139,7 @@ function buildRows(snap: Snapshot, B: ModelParams): BoardRow[] {
       token_status: trading ? 'trading' : 'pre-token',
       on_watchlist: snap.watchlist.indexOf(p.slug) >= 0,
       below_floor: p.tvl_usd < snap.floor_usd,
-      implied_value_usd: implied,
+      implied_value_usd: impliedWhole,
       implied_value_terms: {
         base_usd: Math.round(base * 100) / 100,
         horizon_multiplier: Math.round(horiz * 1e4) / 1e4,
@@ -146,12 +151,11 @@ function buildRows(snap: Snapshot, B: ModelParams): BoardRow[] {
       farm: plan, model: MODEL_VERSION,
     });
   }
-  // Rank the subject, pre-token first, then the trading comparison band. Within each
-  // section the order is implied value, ties broken by slug so it is stable run to run.
+  // One ranking over the whole board: descending by the row's implied value -- the
+  // integer the row actually carries -- with slug ascending as a deterministic
+  // tie-break. token_status stays on the row so the page can still separate or
+  // colour the two kinds, but it no longer groups the ranking.
   rows.sort((a, b) => {
-    const as = a.token_status === 'pre-token' ? 0 : 1;
-    const bs = b.token_status === 'pre-token' ? 0 : 1;
-    if (as !== bs) return as - bs;
     return (b.implied_value_usd - a.implied_value_usd) || (a.slug < b.slug ? -1 : 1);
   });
   rows.forEach((r, i) => { r.rank = i + 1; });
