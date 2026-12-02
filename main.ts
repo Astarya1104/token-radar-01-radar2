@@ -16,7 +16,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { parseSnapshot, buildRadar, dataScript, boardIssue, MODEL_VERSION, type Snapshot } from './lib/model.ts';
+import { parseSnapshot, buildRadar, liveRows, dataScript, boardIssue, MODEL, MODEL_VERSION, type Snapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 /** Where the entrypoint's own files live: dashboard/ and screenshots/ are read from here. */
@@ -43,6 +43,8 @@ class EntryError extends Error {
 interface Options {
   input: string;
   output: string;
+  /** --quiet: write the same bytes but print nothing, for a scripted or repeated run. */
+  quiet: boolean;
 }
 
 /**
@@ -66,11 +68,17 @@ function valueOf(argv: string[], name: string): string | null {
   return null;
 }
 
-/** The run's flags: --input and --output, each falling back to its environment or default. */
+/** Whether a boolean flag is set, in either its `--flag` or its bare form. */
+function hasFlag(argv: string[], ...names: string[]): boolean {
+  return argv.some((arg) => names.includes(arg));
+}
+
+/** The run's flags: --input and --output, each falling back to its environment or default, and --quiet. */
 function options(argv: string[]): Options {
   const input = valueOf(argv, '--input') ?? DEFAULT_INPUT;
   const output = valueOf(argv, '--output') ?? process.env.MAKEFUN_OUTPUT_DIR ?? DEFAULT_OUTPUT;
-  return { input, output };
+  const quiet = hasFlag(argv, '--quiet', '-q');
+  return { input, output, quiet };
 }
 
 /** The snapshot's text, refused with the path when the file cannot be read. */
@@ -109,6 +117,30 @@ function summary(rows: number, asOf: string, output: string): string {
   return `Token Radar ${MODEL_VERSION}: wrote ${rows} board row${rows === 1 ? '' : 's'} for the ${asOf} snapshot to ${join(output, 'board.json')}`;
 }
 
+/**
+ * The dashboard's data: the envelope the page reads, with the snapshot's own labels, the model's
+ * constants, the running counts and the two row sets (the ranked board and the live-token set-aside).
+ */
+function dashboardData(
+  radar: { model_version: string; rows: ReturnType<typeof buildRadar>['rows'] },
+  snapshot: Snapshot,
+  live: ReturnType<typeof liveRows>,
+): string {
+  const watchlistSize = snapshot.watchlist.length;
+  const boardSize = radar.rows.length;
+  return dataScript(radar, {
+    as_of: snapshot.as_of,
+    source: snapshot.source,
+    floor_usd: snapshot.floor_usd,
+    model: MODEL,
+    watchlist_size: watchlistSize,
+    board_size: boardSize,
+    early_size: boardSize - watchlistSize,
+    live_size: live.length,
+    live,
+  });
+}
+
 /** The whole run: read, score, write, and say what was written. */
 function main(argv: string[]): number {
   const opts = options(argv);
@@ -116,17 +148,18 @@ function main(argv: string[]): number {
   const snapshot: Snapshot = parseSnapshot(readSnapshot(opts.input));
 
   const { board, radar } = buildRadar(snapshot);
+  const live = liveRows(snapshot);
   const issue = boardIssue(board, snapshot);
   if (issue !== null) throw new EntryError(`the board is not one the gate will take: ${issue}`);
 
   prepareOutput(output);
   writeFileSync(join(output, 'board.json'), boardJson(radar), 'utf8');
-  writeFileSync(join(output, 'data.js'), dataScript(radar), 'utf8');
+  writeFileSync(join(output, 'data.js'), dashboardData(radar, snapshot, live), 'utf8');
   copyTree(join(HERE, 'dashboard'), join(output, 'dashboard'));
   copyTree(join(HERE, 'screenshots'), join(output, 'screenshots'));
   writeFileSync(join(output, 'dossier.json'), buildDossier(output, { text_max_bytes: TEXT_MAX_BYTES }));
 
-  console.log(summary(board.length, snapshot.as_of, output));
+  if (!opts.quiet) console.log(summary(board.length, snapshot.as_of, output));
   return 0;
 }
 
