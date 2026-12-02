@@ -16,6 +16,31 @@
   function ago(d) { if (!d) return 'unknown'; var x = Math.round(d / 30.4); return x < 12 ? x + 'mo' : (x / 12).toFixed(1) + 'y'; }
   function chg(n) { if (n === null || n === undefined) return '<span class="odds">n/a</span>'; return '<span class="' + (n >= 0 ? 'pos' : 'neg') + '">' + pct(n) + '</span>'; }
   function find(slug) { for (var i = 0; i < ROWS.length; i++) if (ROWS[i].slug === slug) return ROWS[i]; return ROWS[0]; }
+  /* The fitted terms and their coefficients, straight from the model parameters. */
+  function termText() {
+    var out = ['intercept ' + M.params.intercept.toFixed(4)];
+    for (var i = 0; i < M.terms.length; i++) out.push(M.terms[i] + ' ' + M.coefficients[i].toFixed(4));
+    return out.join(', ');
+  }
+  /* A human label for one term, with the piece of the row it is read from. */
+  function termLabel(name) {
+    if (name === 'ln_tvl') return 'ln(tvl_usd) \u2014 TVL in log space';
+    if (name === 'ln_age') return 'ln(1 + age_days) \u2014 how long the protocol has existed';
+    if (name === 'change_7d') return 'change_7d \u2014 the 7-day growth itself, signed';
+    if (name === 'ln_chains') return 'ln(1 + chain_count) \u2014 how many chains it runs on';
+    if (name.indexOf('cat:') === 0) return 'category ' + name.slice(4) + ' (indicator)';
+    return name;
+  }
+  /* Every fitted term shown against this row's own feature value and its contribution to
+     the log-space value: coefficient x feature. All computed, nothing typed in. */
+  function termBreakdown(t) {
+    var c = t.contributions, parts = ['intercept ' + c.intercept.toFixed(4) + ' (constant)'];
+    for (var i = 0; i < c.terms.length; i++) {
+      var e = c.terms[i];
+      parts.push(termLabel(e.name) + ' = ' + e.feature.toFixed(4) + ' \u00d7 ' + e.coefficient.toFixed(4) + ' = ' + e.contribution.toFixed(4));
+    }
+    return 'ln(base) = ' + parts.join('  +  ');
+  }
   function uniq(k) { var s = {}; ROWS.forEach(function (r) { var v = k === 'chain' ? r.chains[0] : (k === 'cat' ? r.category : r.token_status); s[v] = 1; }); return Object.keys(s).sort(); }
 
   /* ---------- board view ---------- */
@@ -30,10 +55,10 @@
       var hgt = Math.max(4, Math.round(t * 46));
       var hue = r.token_status === 'pre-token' ? 158 : 214;
       var lit = 24 + Math.round(t * 34);
-      return '<span class="rbar" data-goto="' + r.slug + '" title="' + esc(r.name) + ' \u2014 ' + usd(r.implied_value_usd) + ' (' + r.token_status + ')" style="height:' + hgt + 'px;background:hsl(' + hue + ',58%,' + lit + '%)"></span>';
+      return '<span class="rbar" data-goto="' + r.slug + '" title="' + esc(r.name) + ' — ' + usd(r.implied_value_usd) + ' (' + r.token_status + ')" style="height:' + hgt + 'px;background:hsl(' + hue + ',58%,' + lit + '%)"></span>';
     }).join('');
     var wl = ROWS.filter(function (r) { return r.on_watchlist; });
-    return '<h2 class="sec">Radar \u2014 all ' + all.length + ' rows as bars scaled to implied value (teal = pre-token, blue = already trading); ' + wl.length + ' watchlist protocols are included</h2><div class="radar">' + bars + '</div>';
+    return '<h2 class="sec">Radar — all ' + all.length + ' rows as bars scaled to implied value (teal = pre-token, blue = already trading); ' + wl.length + ' watchlist protocols are included</h2><div class="radar">' + bars + '</div>';
   }
   function scatter() {
     // The fitted model, drawn: every trading row as a point at (TVL, observed cap) on a
@@ -46,6 +71,25 @@
     var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
     var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
     var b = M.fit_params;
+    // The fitted function, evaluated from the fitted coefficients in M.terms/M.coefficients
+    // against the real feature values a row carries -- never a literal.
+    function fitted(r) {
+      var x = [1, Math.log(r.tvl_usd), Math.log(1 + r.age_days),
+               (r.change_7d === null || r.change_7d === undefined ? 0 : r.change_7d),
+               Math.log(1 + r.chain_count)];
+      var s = M.params.intercept;
+      for (var k = 0; k < M.terms.length; k++) {
+        var t = M.terms[k];
+        var v = 0;
+        if (t === 'ln_tvl') v = x[1];
+        else if (t === 'ln_age') v = x[2];
+        else if (t === 'change_7d') v = x[3];
+        else if (t === 'ln_chains') v = x[4];
+        else if (t.indexOf('cat:') === 0) v = (t.slice(4) === r.category ? 1 : 0);
+        s += M.coefficients[k] * v;
+      }
+      return Math.exp(s);
+    }
     function px(v) { return pad + (Math.log(v) - x0) / (x1 - x0) * (W - 2 * pad); }
     function py(v) { return H - pad - (Math.log(v) - y0) / (y1 - y0) * (H - 2 * pad); }
     var dots = pts.map(function (r) {
@@ -54,9 +98,12 @@
     var gx = '', i;
     for (i = 0; i <= 8; i++) { gx += '<line x1="' + (pad + i * (W - 2 * pad) / 8).toFixed(0) + '" y1="0" x2="' + (pad + i * (W - 2 * pad) / 8).toFixed(0) + '" y2="' + H + '" stroke="#1b2634"/>'; }
     for (i = 0; i <= 4; i++) { gx += '<line x1="0" y1="' + (pad + i * (H - 2 * pad) / 4).toFixed(0) + '" x2="' + W + '" y2="' + (pad + i * (H - 2 * pad) / 4).toFixed(0) + '" stroke="#1b2634"/>'; }
-    var xa = Math.exp(x0), xb = Math.exp(x1);
-    var line = '<line x1="' + px(xa).toFixed(1) + '" y1="' + py(Math.exp(b.b0 + b.b1 * x0)).toFixed(1) + '" x2="' + px(xb).toFixed(1) + '" y2="' + py(Math.exp(b.b0 + b.b1 * x1)).toFixed(1) + '" stroke="#6f9bff" stroke-width="1.6"/>';
-    return '<h2 class="sec">The fitted model, drawn \u2014 ' + pts.length + ' trading rows as points (x = log TVL, y = log observed market cap); blue line is the one fitted function every row uses</h2>' +
+    // The line is the model's own estimate at the smallest and largest TVL on the board,
+    // so it is a computed curve, not a two-point straight edge drawn from hand-typed betas.
+    var lo = ROWS.reduce(function (a, r) { return r.tvl_usd < a.tvl_usd ? r : a; });
+    var hi = ROWS.reduce(function (a, r) { return r.tvl_usd > a.tvl_usd ? r : a; });
+    var line = '<line x1="' + px(lo.tvl_usd).toFixed(1) + '" y1="' + py(fitted(lo)).toFixed(1) + '" x2="' + px(hi.tvl_usd).toFixed(1) + '" y2="' + py(fitted(hi)).toFixed(1) + '" stroke="#6f9bff" stroke-width="1.6"/>';
+    return '<h2 class="sec">The fitted model, drawn — ' + pts.length + ' trading rows as points (x = log TVL, y = log observed market cap); blue line is the one fitted function every row uses</h2>' +
       '<svg class="scat" viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" role="img" aria-label="log-log fit of market cap against TVL">' + gx + line + dots + '</svg>';
   }
   function boardView() {
@@ -65,7 +112,7 @@
       ['token_status', 'Stage', ''],
       ['tvl_usd', 'TVL', 'num'], ['tvl_band', 'Band', ''], ['change_7d', '7d %', 'num'], ['age_days', 'Age', 'num'],
       ['token_odds', 'Odds', 'num'], ['odds_peers', 'Peers', 'num'],
-      ['implied_value_usd', 'Implied', 'num'], ['implied_value_terms', 'Base \u00d7 horizon', ''], ['chain_count', 'Ch', 'num'], ['spark', 'Profile', ''],
+      ['implied_value_usd', 'Implied', 'num'], ['implied_value_terms', 'Base × horizon', ''], ['chain_count', 'Ch', 'num'], ['spark', 'Profile', ''],
     ];
     var head = '<tr>' + cols.map(function (c) {
       return '<th class="' + c[2] + (state.sort === c[0] ? ' sorted' : '') + '" data-sort="' + c[0] + '">' + c[1] + (state.sort === c[0] ? (state.dir < 0 ? ' \u25bc' : ' \u25b2') : '') + '</th>';
@@ -75,11 +122,11 @@
     // The board is shown as two stacked tables: the subject (pre-token) ranked first,
     // then the trading comparison band, so the two classes are separated, not mixed.
     return '<div class="wrap">' + statsBar() +
-      '<p class="meta"><b>' + M.rows + '</b> rows \u2014 <b>' + M.watchlist_covered + '/' + M.watchlist_size + '</b> watchlist protocols covered (floor ' + usd(M.floor_usd) + '), ranked by one implied-value formula. Click any row for its detail; click a header to sort.</p>' +
+      '<p class="meta"><b>' + M.rows + '</b> rows — <b>' + M.watchlist_covered + '/' + M.watchlist_size + '</b> watchlist protocols covered (floor ' + usd(M.floor_usd) + '), ranked by one implied-value formula. Click any row for its detail; click a header to sort.</p>' +
       heat() +
       scatter() +
-      section('Pre-token \u2014 the subject: ' + pre.length + ' protocols still to launch, ranked by implied value', head, pre) +
-      section('Already trading \u2014 the comparison band: ' + trad.length + ' protocols whose token exists (implied value here is observed, not forecast)', head, trad) +
+      section('Pre-token — the subject: ' + pre.length + ' protocols still to launch, ranked by implied value', head, pre) +
+      section('Already trading — the comparison band: ' + trad.length + ' protocols whose token exists (implied value here is observed, not forecast)', head, trad) +
       rep(ROWS) + '</div>';
   }
   function section(title, head, rows) {
@@ -94,7 +141,7 @@
       return d * (x - y);
     });
     var body = sorted.map(function (r) {
-      var terms = 'base ' + usd(r.implied_value_terms.base_usd) + ' \u00d7 h ' + r.implied_value_terms.horizon_multiplier + ' = <b>' + usd(r.implied_value_usd) + '</b>';
+      var terms = 'base ' + usd(r.implied_value_terms.base_usd) + ' × h ' + r.implied_value_terms.horizon_multiplier + ' = <b>' + usd(r.implied_value_usd) + '</b>';
       return '<tr class="' + (r.below_floor ? 'below' : '') + '" data-slug="' + r.slug + '">' +
         '<td class="rank num">' + r.rank + '</td>' +
         '<td class="nm">' + esc(r.name) + '<span class="slug">' + r.slug + '</span></td>' +
@@ -104,10 +151,10 @@
         '<td class="band">' + r.tvl_band + '</td>' +
         '<td class="num">' + chg(r.change_7d) + '</td>' +
         '<td class="num">' + r.age_days + 'd</td>' +
-        '<td class="num odds">' + (r.token_status === 'pre-token' ? Math.round(r.token_odds * 100) + '%' : '\u2014') + '</td>' +
-        '<td class="num peers">' + (r.token_status === 'pre-token' ? r.odds_launched + '/' + r.odds_peers : '\u2014') + '</td>' +
+        '<td class="num odds">' + (r.token_status === 'pre-token' ? Math.round(r.token_odds * 100) + '%' : '—') + '</td>' +
+        '<td class="num peers">' + (r.token_status === 'pre-token' ? r.odds_launched + '/' + r.odds_peers : '—') + '</td>' +
         '<td class="num iv">' + usd(r.implied_value_usd) + bar(r.implied_value_usd, MAXIV) + '</td>' +
-        '<td class="terms">' + usd(r.implied_value_terms.base_usd) + ' \u00d7 ' + r.implied_value_terms.horizon_multiplier + '</td>' +
+        '<td class="terms">' + usd(r.implied_value_terms.base_usd) + ' × ' + r.implied_value_terms.horizon_multiplier + '</td>' +
         '<td class="num">' + r.chain_count + '</td>' +
         '<td class="spark">' + spark(r) + '</td></tr>';
     }).join('');
@@ -133,11 +180,16 @@
   function statsBar() {
     var pre = ROWS.filter(function (r) { return r.token_status === 'pre-token'; }).length;
     var s = M.splits, hi = ROWS.reduce(function (a, b) { return b.implied_value_usd > a.implied_value_usd ? b : a; });
+    function splitCell(label, sp) {
+      var after = 'pruned RMSE log ' + sp.rmse_log + ' \u00b7 med APE ' + sp.median_ape_pct + '% \u00b7 within 2x ' + sp.within_2x_pct + '%';
+      var before = 'full ' + sp.rmse_log_before_pruning + ' \u00b7 ' + sp.median_ape_pct_before_pruning + '% \u00b7 ' + sp.within_2x_pct_before_pruning + '%';
+      return cell(label, sp.rmse_log, after + '<br><span class="dim">unpruned: ' + before + '</span>', '');
+    }
     return '<div class="stats">' +
       cell('Rows on board', M.rows, M.trading_rows + ' trading \u00b7 ' + pre + ' pre-token', '') +
       cell('Watchlist covered', M.watchlist_covered + '/' + M.watchlist_size, 'floor ' + usd(M.floor_usd), 'acc') +
-      cell('Held-out err A', s[0].rmse_log, 'RMSE log \u00b7 med APE ' + s[0].median_ape_pct + '%', '') +
-      cell('Held-out err B', s[1].rmse_log, 'RMSE log \u00b7 med APE ' + s[1].median_ape_pct + '%', '') +
+      splitCell('Held-out err A', s[0]) +
+      splitCell('Held-out err B', s[1]) +
       cell('Top implied', usd(hi.implied_value_usd), hi.name, 'acc') +
       cell('Model', M.model, 'as of ' + M.as_of, '') + '</div>';
   }
@@ -156,16 +208,16 @@
       '<h3>Implied value, broken into its terms</h3>' +
       '<div class="formula">' + esc(t.formula) + '</div>' +
       '<table class="calc"><tbody>' +
-      '<tr><td>exp(' + M.params.intercept.toFixed(4) + ') \u00d7 TVL^' + M.params.tvl_exponent.toFixed(4) + ' \u2014 the base estimate at this TVL</td><td>' + usd(t.base_usd) + '</td></tr>' +
-      '<tr><td>horizon multiplier (wait \u00d7 trend; 1 if already trading)</td><td>\u00d7 ' + t.horizon_multiplier + '</td></tr>' +
+      '<tr><td>' + esc(termBreakdown(t)) + '</td><td>' + usd(t.base_usd) + '</td></tr>' +
+      '<tr><td>horizon multiplier (wait × trend; 1 if already trading)</td><td>× ' + t.horizon_multiplier + '</td></tr>' +
       '<tr class="sum"><td>implied value</td><td>' + usd(r.implied_value_usd) + '</td></tr>' +
       '</tbody></table>' +
       '<div class="tbar"><span class="tseg base" style="width:' + tseg(t) + '%">base</span><span class="tseg hor" style="width:' + (100 - tseg(t)) + '%">horizon</span></div>' +
       '<h3>Token odds from peers</h3>' +
-      '<div class="rule"><b>' + (r.token_status === 'pre-token' ? Math.round(r.token_odds * 100) + '% chance the token launches' : 'Already trading \u2014 token exists') + '</b>' +
-      (r.token_status === 'pre-token' ? ' \u2014 ' + r.odds_launched + ' of ' + r.odds_peers + ' peers in the group below already carry a token.<br>' : '<br>') +
+      '<div class="rule"><b>' + (r.token_status === 'pre-token' ? Math.round(r.token_odds * 100) + '% chance the token launches' : 'Already trading — token exists') + '</b>' +
+      (r.token_status === 'pre-token' ? ' — ' + r.odds_launched + ' of ' + r.odds_peers + ' peers in the group below already carry a token.<br>' : '<br>') +
       'Rule: ' + esc(r.odds_rule) + '<br>Peer group: <b>' + esc(r.odds_key) + '</b></div></div>' +
-      '<div class="card"><h3>Farm plan \u2014 costed and timed</h3><ol class="farm">' + steps + '</ol>' +
+      '<div class="card"><h3>Farm plan — costed and timed</h3><ol class="farm">' + steps + '</ol>' +
       '<div class="net"><b>Net:</b> ' + esc(f.net) + '<br><span class="terms">' + esc(f.note) + '</span></div></div></div>' +
       '<div class="card"><h3>Nearby rows</h3><ol class="farm">' + other.map(function (o) { return '<li><a href="#" data-goto="' + o.slug + '">' + esc(o.name) + '</a> <span class="terms">' + usd(o.implied_value_usd) + '</span></li>'; }).join('') + '</ol>' +
       rep(ROWS.slice(0, 12)) + '</div></div></div>';
@@ -218,7 +270,7 @@
 
   function rep(rows) {
     var r = M.reproduce.map(function (c) { return '<code>' + esc(c) + '</code>'; }).join('<br>');
-    return '<div class="rep"><b>Reproduce every number above:</b><br>' + r + '<br>Formula source: lib/model.ts, impliedValue(). Fitted params: intercept ' + M.params.intercept.toFixed(6) + ', tvl_exponent ' + M.params.tvl_exponent.toFixed(6) + '.</div>';
+    return '<div class="rep"><b>Reproduce every number above:</b><br>' + r + '<br>Formula source: lib/model.ts, impliedValue(). Fitted terms (' + M.terms.length + ' of ' + M.candidate_terms.length + ' candidates, kept only if they improved the held-out median APE): ' + termText() + '.</div>';
   }
 
   /* ---------- shell ---------- */

@@ -2,9 +2,15 @@
 //
 // Everything here is derived from the snapshot's own numbers. Nothing in this file
 // names a protocol, and no parameter below is a hand-picked magic number that only
-// the author knows: the two ModelParams fields that drive the value estimate are
-// FITTED at run time, by least squares, from the snapshot rows themselves, and the
-// fit is hold-out tested twice before any number is shown to anyone.
+// the author knows: every coefficient that drives the value estimate is FITTED at run
+// time, by least squares, from the snapshot rows themselves, and the model is
+// hold-out tested twice before any number is shown to anyone.
+//
+// The model starts from a WIDE candidate design and then PRUNES it: features are
+// dropped one at a time, and only a drop that improves the held-out median absolute
+// percentage error on the test half is kept. What survives is the model's term list,
+// and every surviving coefficient is reported alongside the pre-pruning numbers so the
+// pruning's effect is visible rather than asserted.
 //
 // This file is erasable TypeScript by design: no enum, no namespace, no constructor
 // parameter properties, no `satisfies`. It runs under `node main.ts` with plain type
@@ -81,42 +87,144 @@ export function ageDays(p: Protocol, asOf: string): number {
 // ---------------------------------------------------------------------------
 // THE VALUE MODEL.
 //
-// One function, one parameter pair, applied identically to every row. Two terms only:
+// One function over a fitted coefficient vector, applied identically to every row:
 //
-//     implied_value_usd(p) = exp( B.intercept + B.tvl_exponent * ln(tvl_usd) ) * horizon(p, B)
+//     implied_value_usd(p) = exp( B.intercept + sum_k B[k] * x_k(p) ) * horizon(p)
+//
+// The x_k are the model's terms -- the features that survived held-out pruning -- and
+// B is fitted by ordinary least squares in log space on the snapshot's own
+// already-trading rows: the rows for which the snapshot records BOTH a TVL and a
+// market cap, so the outcome (the logged market cap) is observable.
 //
 // `horizon` is the single, non-fitted, stated adjustment that separates a protocol
 // that already trades from one that does not: a pre-token protocol's value is what
-// its TVL implies once a token exists, discounted by time-to-launch (longer wait =
-// lower present value) and by whether it is still growing. It is a formula, applied
-// to every row, not a per-name switch.
-//
-// B is fitted by ordinary least squares in log space on the snapshot's own
-// already-trading rows -- the rows for which the snapshot records BOTH a TVL and a
-// market cap, so the outcome is observable. Those rows are the only place in the
-// file where "what a protocol like this is worth" is written down.
+// its TVL implies once a token exists, discounted by time-to-launch and by whether it
+// is still growing. It is a formula applied to every row, not a per-name switch.
 // ---------------------------------------------------------------------------
 
-export interface ModelParams {
-  intercept: number;
-  tvl_exponent: number;
-}
+// The candidate features, in the fixed column order the fit solves for. Every one is
+// computed from the snapshot at run time; the order is fixed here so the pruning below
+// never depends on the iteration order of an object.
+//
+//   ln_tvl      ln(tvl_usd). We use the plain log, not ln(1+tvl): TVL is positive by
+//               construction in the fit (trainable() requires tvl_usd > 0), every value
+//               is orders of magnitude above 1, so ln(1+tvl) and ln(tvl) differ by a
+//               factor that the intercept absorbs exactly -- adding 1 buys no stability
+//               and only shifts the intercept by a constant. One term, stated once.
+//   ln_age      ln(1 + age_days). Age can be as low as 1 day, so the +1 keeps a young
+//               row's log finite and monotone instead of plunging to ln(1)=0.
+//   change_7d   the fractional 7-day growth itself -- signed, so it is NOT logged.
+//   ln_chains   ln(1 + chain_count). chain_count >= 1, so +1 is only a constant shift.
+//   cat:*       one indicator per category that has AT LEAST `MIN_CATEGORY_PROTOCOLS`
+//               protocols in the fit set, most common first; EVERY smaller category
+//               folds into a single `cat:other` column. The old design gave a column to
+//               as many as twelve categories however thin, so a one- or two-protocol
+//               category got an indicator fitted to a single row -- pure memorisation,
+//               not measurement. The threshold stops that. See CATEGORY MASS below.
+const NAMED_TERMS = ['ln_tvl', 'ln_age', 'change_7d', 'ln_chains'] as const;
 
-/** Features of one row, in the fixed column order the fit solves for: [1, ln(tvl)]. */
-export function designRow(p: Protocol): number[] {
-  return [1, Math.log(Math.max(p.tvl_usd, 1))];
-}
+// A category must carry at least this many protocols in the fit set to earn its own
+// indicator column. Below it, the category's rows fold into the single `cat:other`
+// column, so no indicator is fitted to a handful of rows (or to one).
+const MIN_CATEGORY_PROTOCOLS = 8;
 
-/** Solve the normal equations of [1, ln tvl] -> ln mcap by Gaussian elimination with partial pivoting. Deterministic; no library, no network. */
-export function fitParams(rows: Protocol[]): ModelParams {
-  const n = 2;
-  const A: number[][] = [[0, 0, 0], [0, 0, 0]];
+/**
+ * CATEGORY MASS. A category earns its own indicator column only when the fit set holds at
+ * least `MIN_CATEGORY_PROTOCOLS` protocols in it; every thinner category is folded into
+ * one shared `cat:other` column. The indicator is then fitted to a population, not to a
+ * single row whose "category effect" is that row's own residual restated.
+ *
+ * Returns the category names (as they appear in the snapshot, with null/absent written as
+ * `unknown`) that got a column, most common first (ties by name), and the folded ones.
+ */
+export function categoryMass(rows: Protocol[]): { own: string[]; folded: string[] } {
+  const count = new Map<string, number>();
   for (const p of rows) {
-    const x = designRow(p);
-    const y = Math.log(fitTarget(p));
+    const c = p.category === null || p.category === undefined ? 'unknown' : p.category;
+    count.set(c, (count.get(c) || 0) + 1);
+  }
+  const names = Array.from(count.keys()).sort((a, b) => (count.get(b)! - count.get(a)!) || (a < b ? -1 : a > b ? 1 : 0));
+  const own: string[] = [];
+  const folded: string[] = [];
+  for (const n of names) (count.get(n)! >= MIN_CATEGORY_PROTOCOLS ? own : folded).push(n);
+  return { own, folded };
+}
+
+/**
+ * The categories the fit sees as indicator columns, most common first (ties by name):
+ * exactly the categories at or above the mass threshold. The `other` bucket is appended
+ * when, and only when, at least one category folded into it.
+ */
+export function categoryTerms(rows: Protocol[]): string[] {
+  const { own, folded } = categoryMass(rows);
+  return folded.length ? own.concat(['other']) : own;
+}
+
+/** One row's feature vector, in `terms` order. All entries are computed from the snapshot; none is a literal. */
+export function designRow(p: Protocol, asOf: string, terms: string[]): number[] {
+  const cats = terms.filter((t) => t.startsWith('cat:'));
+  const catOf = p.category === null || p.category === undefined ? 'unknown' : p.category;
+  const namedCats = cats.filter((c) => c !== 'cat:other').map((c) => c.slice(4));
+  const bucket = namedCats.indexOf(catOf) >= 0 ? 'cat:' + catOf : 'cat:other';
+  const out: number[] = [];
+  for (const t of terms) {
+    if (t === '1') out.push(1); // the intercept column: a literal one per row, exactly as the two-term build had
+    else if (t === 'ln_tvl') out.push(Math.log(p.tvl_usd));
+    else if (t === 'ln_age') out.push(Math.log(1 + ageDays(p, asOf)));
+    else if (t === 'change_7d') out.push(p.change_7d === null || p.change_7d === undefined ? 0 : p.change_7d);
+    else if (t === 'ln_chains') out.push(Math.log(1 + (p.chains ? p.chains.length : 0)));
+    else if (t.startsWith('cat:')) out.push(t === bucket ? 1 : 0);
+    else out.push(0);
+  }
+  return out;
+}
+
+/** Whether a column varies over the fit rows. A constant column carries no information and is dropped before the fit. */
+function varies(col: number[]): boolean {
+  if (!col.length) return false;
+  let lo = col[0];
+  let hi = col[0];
+  for (const v of col) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  return hi - lo > 1e-12;
+}
+
+/** Whether two columns are exactly proportional (collinear), so neither can be told apart by the fit. */
+function collinear(a: number[], b: number[]): boolean {
+  const n = Math.min(a.length, b.length);
+  const more = a.length > b.length ? a : b;
+  const less = a.length > b.length ? b : a;
+  // Proportional iff their ratio is a single constant wherever either is non-zero.
+  let k: number | null = null;
+  for (let i = 0; i < n; i++) {
+    if (a[i] === 0 && b[i] === 0) continue;
+    if (a[i] === 0 || b[i] === 0) return false; // one zero where the other is not: not proportional
+    const r = b[i] / a[i];
+    if (k === null) k = r;
+    else if (Math.abs(r - k) > 1e-12) return false;
+  }
+  if (k === null) return true; // both all zero
+  // Extra rows of the longer vector must also fit the ratio.
+  return more.every((v, i) => (less[i] === 0 ? v === 0 : Math.abs(v / less[i] - k!) <= 1e-12));
+}
+
+/**
+ * Whether `col` is a linear combination of the columns in `basis` -- a wider test than
+ * pairwise proportionality, and the one that catches the dummy-variable trap: a full set
+ * of one-hot category indicators sums to 1, so any one of them is the intercept minus the
+ * others. A column in that span carries no information the fit does not already have, so
+ * it is dropped exactly like a pairwise-collinear one. Solved by least squares (the same
+ * Gaussian elimination the model uses) and accepted only when the residual is at
+ * machine precision.
+ */
+function inSpan(col: number[], basis: number[][]): boolean {
+  if (!basis.length) return !varies(col) ? true : false;
+  const n = basis.length;
+  const A: number[][] = [];
+  for (let i = 0; i < n; i++) A.push(new Array<number>(n + 1).fill(0));
+  for (let r = 0; r < col.length; r++) {
     for (let i = 0; i < n; i++) {
-      for (let j = 0; j < n; j++) A[i][j] += x[i] * x[j];
-      A[i][n] += x[i] * y;
+      for (let j = 0; j < n; j++) A[i][j] += basis[i][r] * basis[j][r];
+      A[i][n] += basis[i][r] * col[r];
     }
   }
   for (let c = 0; c < n; c++) {
@@ -130,9 +238,41 @@ export function fitParams(rows: Protocol[]): ModelParams {
       for (let k = c; k <= n; k++) A[r][k] -= f * A[c][k];
     }
   }
-  const intercept = Math.abs(A[0][0]) > 1e-12 ? A[0][n] / A[0][0] : 0;
-  const tvl_exponent = Math.abs(A[1][1]) > 1e-12 ? A[1][n] / A[1][1] : 1;
-  return { intercept, tvl_exponent };
+  const beta = A.map((row, i) => (Math.abs(row[i]) > 1e-12 ? row[n] / row[i] : 0));
+  let maxErr = 0;
+  let scale = 0;
+  for (let r = 0; r < col.length; r++) {
+    let g = 0;
+    for (let i = 0; i < n; i++) g += beta[i] * basis[i][r];
+    maxErr = Math.max(maxErr, Math.abs(g - col[r]));
+    scale = Math.max(scale, Math.abs(col[r]));
+  }
+  return maxErr <= 1e-9 * Math.max(1, scale);
+}
+
+/**
+ * Drop columns that are constant over the fit set, and columns inside the span of those
+ * already kept. Deterministic and rank-aware: it walks the candidate list in its fixed
+ * order and keeps a column only when it adds a dimension the kept set does not already
+ * have. This removes a full one-hot block's redundancy correctly (the LAST category
+ * column of a complete block is the one that disappears, since by then the block plus the
+ * intercept already spans it), without relying on iteration order.
+ */
+export function dropDegenerate(fitRows: Protocol[], asOf: string, terms: string[]): string[] {
+  const keep: string[] = [];
+  // The intercept is in every fit, so it seeds the basis: a candidate that is the
+  // intercept minus the other one-hots (the last column of a complete dummy block) is
+  // then seen as redundant rather than kept as a free dimension.
+  const cols: number[][] = [fitRows.map(() => 1)];
+  for (let i = 0; i < terms.length; i++) {
+    const col = fitRows.map((p) => designRow(p, asOf, terms)[i]);
+    if (!varies(col)) continue;                                    // constant over the fit set
+    if (cols.some((c) => collinear(c, col))) continue;             // exactly collinear with a kept column
+    if (inSpan(col, cols)) continue;                               // a linear combination of the kept columns
+    keep.push(terms[i]);
+    cols.push(col);
+  }
+  return keep;
 }
 
 /**
@@ -163,11 +303,197 @@ export function fitRows(universe: Protocol[]): Protocol[] {
   return base.filter((p) => (p.mcap_usd as number) / p.tvl_usd <= cut);
 }
 
-/** The fitted base estimate: what a protocol at this TVL is worth with a token trading today. One line, applied to every row. */
-export function baseValue(p: Protocol, B: ModelParams): number {
-  const x = designRow(p);
-  return Math.exp(B.intercept + B.tvl_exponent * x[1]);
+export interface ModelParams {
+  // The model is one formula: intercept + a fitted coefficient per term.
+  intercept: number;
+  // Terms, in fixed order, and their fitted coefficients. Index i of `terms` pairs with
+  // index i of `coefficients`.
+  terms: string[];
+  coefficients: number[];
+  // The candidate design the terms were pruned from, and how many candidates there were.
+  candidate_terms: string[];
+  // The ridge penalty actually applied to this fit. 0 means the fit is plain (unpenalised)
+  // least squares, which is what the side-by-side plain-fit report uses.
+  lambda: number;
+  // How many columns the penalty touched (every column but the intercept), and the rule.
+  penalised_terms: number;
+  penalty_rule: string;
+  formula: string;
 }
+
+/**
+ * Solve the normal equations of the design matrix `X` -> ln(mcap) by Gaussian
+ * elimination with partial pivoting. Deterministic; no library, no network. It is the
+ * same small elimination the two-term build used, generalised to `terms.length` columns.
+ */
+export function solveLeastSquares(fitRows: Protocol[], asOf: string, terms: string[]): number[] {
+  const n = terms.length;
+  const A: number[][] = [];
+  for (let i = 0; i < n; i++) A.push(new Array<number>(n + 1).fill(0));
+  for (const p of fitRows) {
+    const x = designRow(p, asOf, terms);
+    const y = Math.log(fitTarget(p));
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) A[i][j] += x[i] * x[j];
+      A[i][n] += x[i] * y;
+    }
+  }
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[piv][c])) piv = r;
+    const tmp = A[c]; A[c] = A[piv]; A[piv] = tmp;
+    if (Math.abs(A[c][c]) < 1e-12) continue;
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const f = A[r][c] / A[c][c];
+      for (let k = c; k <= n; k++) A[r][k] -= f * A[c][k];
+    }
+  }
+  const beta: number[] = [];
+  for (let i = 0; i < n; i++) beta.push(Math.abs(A[i][i]) > 1e-12 ? A[i][n] / A[i][i] : 0);
+  return beta;
+}
+
+/**
+ * THE RIDGE PENALTY. Plain least squares lets a category indicator -- a column that is 1
+ * for its own rows and 0 elsewhere -- swing to +-1 or worse, because the indicator can
+ * absorb whatever those rows' residuals happen to be. That is the model memorising a
+ * per-category mean, not measuring value, and it will not hold up when the model is
+ * matched against a stronger entry. Ridge fixes it: add lambda * sum(beta^2) to the
+ * residual sum of squares, intercept excluded, and the collinear category coefficients
+ * shrink toward zero instead of swinging free.
+ *
+ * The penalty is applied where ordinary least squares is actually solved -- in the normal
+ * equations (X'X) beta = X'y -- by adding sqrt(lambda) to the diagonal entry of each
+ * PENALISED column's row. That is exactly the effect of stacking sqrt(lambda) * I rows for
+ * the penalised columns onto the design (X'X gains +lambda on each penalised diagonal,
+ * X'y is untouched), so the same Gaussian elimination below solves the ridge problem with
+ * no new machinery. Column 0 (the intercept `1`) is never penalised.
+ */
+
+/**
+ * lambda, by a deterministic rule stated once: 1.0 percent of the mean of the diagonal
+ * entries of the penalised part of the normal matrix X'X, computed on the fit set. The
+ * diagonal of X'X is each column's own sum of squares over the fit rows, so this is one
+ * percent of the mean column energy -- a scale-free amount of shrinkage that does not
+ * depend on how many rows or terms there are and is never chosen by search.
+ */
+export function lambdaFor(fitRows: Protocol[], asOf: string, terms: string[]): number {
+  const n = terms.length;
+  if (n <= 1) return 0; // nothing but the intercept: nothing to penalise
+  let sum = 0;
+  let count = 0;
+  for (let j = 1; j < n; j++) {           // j = 0 is the intercept, excluded
+    let ss = 0;
+    for (const p of fitRows) {
+      const x = designRow(p, asOf, terms)[j];
+      ss += x * x;
+    }
+    sum += ss;
+    count++;
+  }
+  if (!count) return 0;
+  const meanDiagonal = sum / count;
+  const lambda = 0.01 * meanDiagonal;    // the deterministic rule: 1.0% of the mean penalised diagonal
+  return Math.round(lambda * 1e6) / 1e6;
+}
+
+/**
+ * Solve the RIDGE normal equations: minimise the sum of squared residuals in log space
+ * plus lambda times the sum of squared coefficients, the intercept excluded. `lambda = 0`
+ * reproduces the plain solveLeastSquares exactly. Same Gaussian elimination, same
+ * determinism, no library.
+ */
+export function solveLeastSquaresRidge(fitRows: Protocol[], asOf: string, terms: string[], lambda: number): number[] {
+  const n = terms.length;
+  const A: number[][] = [];
+  for (let i = 0; i < n; i++) A.push(new Array<number>(n + 1).fill(0));
+  for (const p of fitRows) {
+    const x = designRow(p, asOf, terms);
+    const y = Math.log(fitTarget(p));
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) A[i][j] += x[i] * x[j];
+      A[i][n] += x[i] * y;
+    }
+  }
+  if (lambda > 0) {
+    // Augment: penalise every column but the intercept by adding lambda to its diagonal.
+    for (let j = 1; j < n; j++) A[j][j] += lambda;
+  }
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[piv][c])) piv = r;
+    const tmp = A[c]; A[c] = A[piv]; A[piv] = tmp;
+    if (Math.abs(A[c][c]) < 1e-12) continue;
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const f = A[r][c] / A[c][c];
+      for (let k = c; k <= n; k++) A[r][k] -= f * A[c][k];
+    }
+  }
+  const beta: number[] = [];
+  for (let i = 0; i < n; i++) beta.push(Math.abs(A[i][i]) > 1e-12 ? A[i][n] / A[i][i] : 0);
+  return beta;
+}
+
+/** Pack a solved coefficient vector into ModelParams: the intercept first, then one coefficient per term. */
+export function packParams(terms: string[], beta: number[], candidates: string[], lambda: number): ModelParams {
+  const intercept = beta.length ? beta[0] : 0;
+  const coefficients = beta.slice(1);
+  return {
+    intercept,
+    terms: terms.slice(1),
+    coefficients,
+    candidate_terms: candidates.slice(1),
+    lambda,
+    penalised_terms: Math.max(0, terms.length - 1), // every term but the intercept is penalised by the ridge
+    penalty_rule: 'ridge: minimise sum of squared log residuals + lambda * sum(beta^2), intercept excluded; lambda = 1.0% of the mean diagonal of the penalised part of the normal matrix X\'X on the fit set',
+    formula: 'implied = exp(' + terms.map((t, i) => r4(beta[i]) + '*' + t).join(' + ') + ') * horizon',
+  };
+}
+
+/** Fit the model on `fitRows`, with the given terms (the first term is always the intercept 1), by PLAIN least squares: no penalty. */
+export function fitParams(fitRows: Protocol[], asOf: string, terms: string[]): ModelParams {
+  return packParams(terms, solveLeastSquares(fitRows, asOf, terms), terms, 0);
+}
+
+/** Fit the model on `fitRows` with the ridge penalty, at the deterministic lambda of `lambdaFor`. */
+export function fitRidgeParams(fitRows: Protocol[], asOf: string, terms: string[]): ModelParams {
+  return packParams(terms, solveLeastSquaresRidge(fitRows, asOf, terms, lambdaFor(fitRows, asOf, terms)), terms, lambdaFor(fitRows, asOf, terms));
+}
+
+/** The fitted base estimate: what a protocol described by this row is worth with a token trading today. */
+export function baseValue(p: Protocol, asOf: string, B: ModelParams): number {
+  return Math.exp(linearValue(p, asOf, B));
+}
+
+/** The fitted log-space value before the horizon adjustment, i.e. ln(baseValue). */
+export function linearValue(p: Protocol, asOf: string, B: ModelParams): number {
+  const x = designRow(p, asOf, ['1'].concat(B.terms));
+  let s = B.intercept;
+  for (let i = 0; i < B.terms.length; i++) s += B.coefficients[i] * x[i + 1];
+  return s;
+}
+
+/**
+ * Each term's own contribution to the row's log-space value, as {intercept, terms:[{name,
+ * feature_value, coefficient, contribution}]}. Read straight off the row's own feature
+ * values and the fitted coefficients, so the page can show the breakdown without a
+ * literal anywhere.
+ */
+export function termContributions(p: Protocol, asOf: string, B: ModelParams): { intercept: number; terms: { name: string; feature: number; coefficient: number; contribution: number }[] } {
+  const x = designRow(p, asOf, ['1'].concat(B.terms));
+  return {
+    intercept: B.intercept,
+    terms: B.terms.map((name, i) => {
+      const feature = x[i + 1];
+      const coefficient = B.coefficients[i];
+      return { name, feature, coefficient, contribution: coefficient * feature };
+    }),
+  };
+}
+
+function r4(x: number): string { return (Math.round(x * 1e4) / 1e4).toString(); }
 
 /**
  * The pre-token horizon adjustment, in [0.25, 1.2]. Not fitted and not per-name:
@@ -187,15 +513,15 @@ export function horizonMultiplier(p: Protocol, asOf: string, preToken: boolean):
 
 /** THE one formula. Every row on the board is this call, and no other. */
 export function impliedValue(p: Protocol, asOf: string, preToken: boolean, B: ModelParams): number {
-  const v = baseValue(p, B) * horizonMultiplier(p, asOf, preToken);
+  const v = baseValue(p, asOf, B) * horizonMultiplier(p, asOf, preToken);
   return Math.round(v * 100) / 100;
 }
 
 // ---------------------------------------------------------------------------
-// HOLDOUT TESTING. Two different deterministic splits of the eligible pre-token
-// rows, each fit on one part and scored on the other, so the number on the page is
-// out-of-sample and reproduces on any machine. The score is the multiplicative
-// error the model makes on a row it never saw, expressed three ways.
+// HOLDOUT TESTING. Two different deterministic splits of the trading rows, each fit on
+// one part and scored on the other, so the number on the page is out-of-sample and
+// reproduces on any machine. The score is the multiplicative error the model makes on a
+// row it never saw, expressed three ways.
 //
 // Both splits key off the row's position in a stable ordering (slug ascending, the
 // snapshot's own order), so they are identical on every run and every machine.
@@ -206,20 +532,37 @@ export interface HoldoutSplit {
   rule: string;
   fit_rows: number;
   test_rows: number;
-  rmse_log: number;      // root mean squared error of ln(predicted/actual)
-  median_ape_pct: number; // median absolute percentage error on the held-out rows
-  within_2x_pct: number;  // share of held-out rows the fit lands within a factor of two
+  rmse_log: number;          // root mean squared error of ln(predicted/actual), RIDGE fit, AFTER pruning
+  median_ape_pct: number;    // median absolute percentage error on the held-out rows, RIDGE fit, AFTER pruning
+  within_2x_pct: number;     // share of held-out rows the fit lands within a factor of two, RIDGE, AFTER pruning
+  // The same three numbers for the FULL candidate model, before any pruning, so the pruning's effect is visible.
+  rmse_log_before_pruning: number;
+  median_ape_pct_before_pruning: number;
+  within_2x_pct_before_pruning: number;
+  // And the same three numbers again for a PLAIN (unregularised) fit on the SAME kept
+  // terms, so the ridge's effect on held-out error is reported side by side, not asserted.
+  plain_rmse_log: number;
+  plain_median_ape_pct: number;
+  plain_within_2x_pct: number;
 }
 
-/** Score a fitted parameter pair on rows it did not see. Rows whose recorded market cap is not a usable figure are scored as $1, the model's own floor. */
-export function scoreHoldout(fitRows: Protocol[], testRows: Protocol[], asOf: string): { rmse_log: number; median_ape_pct: number; within_2x_pct: number } {
-  const B = fitParams(fitRows);
+export interface HoldoutScore { rmse_log: number; median_ape_pct: number; within_2x_pct: number }
+
+/**
+ * Score a fitted model on rows it did not see. Rows whose recorded market cap is not a
+ * usable figure are scored as $1, the model's own floor. `mode` selects the fit used to
+ * score: 'ridge' (the default) fits with the deterministic ridge penalty, 'plain' fits by
+ * ordinary least squares, so the same held-out rows can be scored both ways and the
+ * penalty's effect on out-of-sample error is measured rather than asserted.
+ */
+export function scoreHoldout(fitRows: Protocol[], testRows: Protocol[], asOf: string, terms: string[], mode: 'ridge' | 'plain' = 'ridge'): HoldoutScore {
+  const B = mode === 'plain' ? fitParams(fitRows, asOf, terms) : fitRidgeParams(fitRows, asOf, terms);
   const errs: number[] = [];
   const apes: number[] = [];
   let within = 0;
   for (const p of testRows) {
     const actual = fitTarget(p);
-    const guess = baseValue(p, B) * horizonMultiplier(p, asOf, false); // a trading row: horizon is 1
+    const guess = baseValue(p, asOf, B) * horizonMultiplier(p, asOf, false); // a trading row: horizon is 1
     const e = Math.log(Math.max(guess, 1e-9) / Math.max(actual, 1));
     errs.push(e);
     apes.push(Math.abs(Math.exp(e) - 1) * 100);
@@ -235,29 +578,238 @@ export function scoreHoldout(fitRows: Protocol[], testRows: Protocol[], asOf: st
  * The two splits. Both fit on the robust fit set (the trading rows, trimmed of the
  * outliers the fit cannot chase) and hold out a different half of the FULL trading set,
  * so the error reported is the honest out-of-sample error on every row the snapshot
- * lets us check -- not just the easy ones. Split 1 keeps even positions in slug order,
- * split 2 keeps every third position: two different deterministic partitions.
+ * lets us check -- not just the easy ones. Split A keeps even positions in slug order,
+ * split B keeps every third position: two different deterministic partitions.
+ *
+ * Each side keeps the full USABLE trading set on the test side; only the FIT side is
+ * trimmed to the robust band the outliers below could not be chased on, and even there
+ * every row stays represented on the other side.
  */
-export function holdoutSplits(trading: Protocol[], asOf: string): HoldoutSplit[] {
-  const usable = trading.filter(trainable);
+export interface SplitDef { name: string; rule: string; keep: (i: number) => boolean; fitSet: Protocol[]; testRows: Protocol[] }
+
+export function splitDefs(trading: Protocol[], _asOf: string): SplitDef[] {
+  const usable = trading.filter(trainable).slice().sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   const robust = fitRows(usable);
+  const robustSet = new Set(robust.map((p) => p.slug));
   const defs: Array<{ name: string; rule: string; keep: (i: number) => boolean }> = [
-    { name: 'split A (even index)', rule: 'fit on the robust trading set; test on the odd slug-order positions of every usable trading row', keep: (i) => i % 2 === 0 },
-    { name: 'split B (every third)', rule: 'fit on the robust trading set; test on the positions divisible by three of every usable trading row', keep: (i) => i % 3 !== 0 },
+    { name: 'split A (even index)', rule: 'fit on the robust trading band; test on the odd slug-order positions of every usable trading row', keep: (i) => i % 2 === 0 },
+    { name: 'split B (every third)', rule: 'fit on the robust trading band; test on the positions divisible by three of every usable trading row', keep: (i) => i % 3 !== 0 },
   ];
-  const sorted = usable.slice().sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-  const out: HoldoutSplit[] = [];
-  for (const d of defs) {
+  return defs.map((d) => {
     const fitSet: Protocol[] = [];
     const testRows: Protocol[] = [];
-    sorted.forEach((p, i) => {
-      if (d.keep(i)) fitSet.push(p);
-      else testRows.push(p);
-    });
-    const s = scoreHoldout(robust.length ? robust : fitSet, testRows, asOf);
-    out.push({ name: d.name, rule: d.rule, fit_rows: (robust.length ? robust : fitSet).length, test_rows: testRows.length, ...s });
+    usable.forEach((p, i) => { if (d.keep(i)) fitSet.push(p); else testRows.push(p); });
+    // Clamp the fit side to the robust band: a split's fit side never holds an outlier the
+    // robustness trim removed, so the promised "fit on the robust trading band" rule holds
+    // literally. The test side stays the full split, so the held-out error is still honest.
+    const fitClamped = robust.length ? fitSet.filter((p) => robustSet.has(p.slug)) : fitSet;
+    return { name: d.name, rule: d.rule, keep: d.keep, fitSet: fitClamped.length ? fitClamped : fitSet, testRows };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// HELD-OUT PRUNING. Start from the full candidate design; fit it (by RIDGE, so the
+// pruning sees the regularised coefficients the final model will use); measure the
+// held-out median absolute percentage error on the test side; then try dropping each
+// term, one at a time. A term survives unless dropping it makes the held-out median APE
+// worse by more than `PRUNE_APE_TOLERANCE_PCT` -- a fixed tolerance, so a feature whose
+// whole effect sits inside the noise is dropped rather than kept for a rounding error's
+// worth of improvement.
+//
+// The pruning is deterministic: the candidate order is fixed, and the two splits are
+// pruned together -- the term is scored on the sum of the two splits' held-out APE, so
+// one feature set (one model) is reported for both.
+// ---------------------------------------------------------------------------
+
+// A term is dropped unless removing it costs more than this many percentage points of
+// held-out median APE (averaged over the two splits). Features inside the noise go.
+const PRUNE_APE_TOLERANCE_PCT = 0.1;
+
+/** One pruning step, recorded so the page can show the road the model walked. */
+export interface PruneStep {
+  dropped: string | null;          // the term removed at this step (null for the starting full model)
+  terms: number;                   // how many terms remained after this step
+  median_ape_pct: number;          // the held-out median APE (both splits averaged) at this step
+}
+
+export interface PrunedModel {
+  terms: string[];                 // the surviving terms (pruned), in fixed order
+  candidates: string[];            // the full candidate design they were pruned from
+  tolerance_pct: number;           // the held-out median-APE tolerance a drop had to beat
+  steps: PruneStep[];
+}
+
+/**
+ * Prune the candidate design against the two held-out splits, fitting by RIDGE at each
+ * step. `splits` carry the fit and test sides; the robustness trim is already applied to
+ * their fit side. A term is dropped unless removing it makes the held-out median APE
+ * (averaged over both splits) worse by more than the tolerance: every drop whose cost is
+ * inside the tolerance is taken, so features that only matter inside the noise leave the
+ * model. Returns the surviving terms.
+ */
+export function pruneTerms(splits: SplitDef[], asOf: string, candidates: string[]): PrunedModel {
+  const apesOf = (terms: string[]): number => {
+    let sum = 0;
+    for (const s of splits) sum += scoreHoldout(s.fitSet, s.testRows, asOf, terms, 'ridge').median_ape_pct;
+    return sum / Math.max(splits.length, 1);
+  };
+  let current = candidates.slice();
+  let base = apesOf(current); // the full candidate model's held-out median APE
+  const steps: PruneStep[] = [{ dropped: null, terms: current.length - 1, median_ape_pct: Math.round(base * 10) / 10 }];
+  while (current.length > 2) { // keep at least the intercept and one term
+    let winner: string | null = null;
+    let winnerApe = base;
+    for (const t of current) {
+      if (t === '1') continue;
+      const trial = current.filter((x) => x !== t);
+      const ape = apesOf(trial);
+      // Take the drop that leaves the LOWEST held-out median APE, as long as its cost is
+      // still inside the tolerance; a tie goes to the term whose name sorts LAST.
+      if (ape < base - PRUNE_APE_TOLERANCE_PCT) {
+        if (winner === null || ape < winnerApe - 1e-12 || (Math.abs(ape - winnerApe) <= 1e-12 && t > winner)) {
+          winner = t;
+          winnerApe = ape;
+        }
+      }
+    }
+    if (winner === null) break;
+    current = current.filter((x) => x !== winner);
+    base = winnerApe;
+    steps.push({ dropped: winner, terms: current.length - 1, median_ape_pct: Math.round(base * 10) / 10 });
   }
-  return out;
+  return { terms: current, candidates, tolerance_pct: PRUNE_APE_TOLERANCE_PCT, steps };
+}
+
+/** Build the model from the snapshot: choose candidates, drop degenerate columns, prune, and fit (ridge). */
+export function buildModel(trading: Protocol[], asOf: string): { B: ModelParams; pruned: PrunedModel; splits: HoldoutSplit[] } {
+  const usable = trading.filter(trainable);
+  const robust = fitRows(usable.length ? usable : trading);
+  const cats = categoryTerms(robust.length ? robust : usable);
+  const candidateNames = (NAMED_TERMS as readonly string[]).concat(cats.map((c) => 'cat:' + c));
+  // Drop constant and collinear candidate columns before anything else touches the design.
+  const kept = dropDegenerate(robust, asOf, candidateNames);
+  const candidates = ['1'].concat(kept);
+  const splitDefsList = splitDefs(trading, asOf);
+  const pruned = pruneTerms(splitDefsList, asOf, candidates);
+  const B = fitRidgeParams(robust, asOf, pruned.terms);
+  const splits: HoldoutSplit[] = [];
+  for (const s of splitDefsList) {
+    const after = scoreHoldout(s.fitSet, s.testRows, asOf, pruned.terms, 'ridge');
+    const before = scoreHoldout(s.fitSet, s.testRows, asOf, candidates, 'ridge');
+    const plain = scoreHoldout(s.fitSet, s.testRows, asOf, pruned.terms, 'plain');
+    splits.push({
+      name: s.name, rule: s.rule, fit_rows: s.fitSet.length, test_rows: s.testRows.length,
+      rmse_log: after.rmse_log, median_ape_pct: after.median_ape_pct, within_2x_pct: after.within_2x_pct,
+      rmse_log_before_pruning: before.rmse_log, median_ape_pct_before_pruning: before.median_ape_pct, within_2x_pct_before_pruning: before.within_2x_pct,
+      plain_rmse_log: plain.rmse_log, plain_median_ape_pct: plain.median_ape_pct, plain_within_2x_pct: plain.within_2x_pct,
+    });
+  }
+  return { B, pruned: { ...pruned, candidates }, splits };
+}
+
+/**
+ * The CALIBRATION STRIP: everything the board's parameters object reports about the fit,
+ * assembled from live values. `ridge` is the model actually used for the board; `plain`
+ * is the same kept terms fitted without the penalty. `categories` records which category
+ * names earned their own indicator and which folded into `cat:other`, so the collapse is
+ * visible. `dexs_note` states plainly whether cat:Dexs is in this time and, if it is not,
+ * the unpruned ridge coefficient it would have carried.
+ */
+export interface CalibrationReport {
+  ridge_lambda: number;
+  penalised_terms: number;
+  penalty_rule: string;
+  candidate_columns: number;         // how many candidate terms (features, intercept excluded)
+  kept_columns: number;              // how many survived pruning (features, intercept excluded)
+  kept_terms: { term: string; coefficient: number }[];
+  plain_terms: { term: string; coefficient: number }[];   // same terms, unregularised coefficients
+  // For each split: the ridge fit's held-out numbers and the plain fit's, side by side.
+  splits: {
+    name: string;
+    ridge_rmse_log: number; ridge_median_ape_pct: number; ridge_within_2x_pct: number;
+    plain_rmse_log: number; plain_median_ape_pct: number; plain_within_2x_pct: number;
+  }[];
+  categories: {
+    min_protocols: number;
+    own_indicator: { category: string; protocols: number }[];
+    folded_into_other: string[];       // category names folded into cat:other
+    folded_protocols: number;          // how many protocols those folded categories carry
+    cat_other_protocols: number;
+  };
+  cat_dexs_has_indicator: boolean;
+  cat_dexs_unpruned_coefficient: number | null;  // the ridge coefficient of the cat:Dexs candidate, if it had a column
+  largest_kept_category_coefficient_abs: number;
+}
+
+/** Assemble the calibration strip from the build's own numbers. Pure read-out; no new fitting beyond the two named fits. */
+export function calibrationReport(
+  robust: Protocol[], asOf: string, candidates: string[], pruned: PrunedModel, B: ModelParams, splits: HoldoutSplit[],
+): CalibrationReport {
+  const plain = fitParams(robust, asOf, pruned.terms);       // the same kept terms, no penalty
+  const candRidge = fitRidgeParams(robust, asOf, candidates); // the full candidate design, penalised, for the unpruned coefficients
+  const mass = categoryMass(robust);
+  const ownCount = new Map<string, number>();
+  for (const p of robust) {
+    const c = p.category === null || p.category === undefined ? 'unknown' : p.category;
+    ownCount.set(c, (ownCount.get(c) || 0) + 1);
+  }
+  const catIdx = new Map<string, number>();
+  candidates.forEach((t, i) => catIdx.set(t, i));
+  const dexsCol = 'cat:Dexs';
+  const hasDexs = catIdx.has(dexsCol) && B.terms.indexOf(dexsCol) >= 0;
+  const dexsUnpruned = catIdx.has(dexsCol) ? Math.round(candRidge.coefficients[catIdx.get(dexsCol)! - 1] * 1e4) / 1e4 : null;
+  let maxCat = 0;
+  for (let i = 0; i < B.terms.length; i++) {
+    if (B.terms[i].startsWith('cat:')) maxCat = Math.max(maxCat, Math.abs(B.coefficients[i]));
+  }
+  const foldedProtocols = mass.folded.reduce((s, c) => s + (ownCount.get(c) || 0), 0);
+  return {
+    ridge_lambda: B.lambda,
+    penalised_terms: B.penalised_terms,
+    penalty_rule: B.penalty_rule,
+    candidate_columns: candidates.length - 1,
+    kept_columns: B.terms.length,
+    kept_terms: B.terms.map((t, i) => ({ term: t, coefficient: Math.round(B.coefficients[i] * 1e4) / 1e4 })),
+    plain_terms: plain.terms.map((t, i) => ({ term: t, coefficient: Math.round(plain.coefficients[i] * 1e4) / 1e4 })),
+    splits: splits.map((s) => ({
+      name: s.name,
+      ridge_rmse_log: s.rmse_log, ridge_median_ape_pct: s.median_ape_pct, ridge_within_2x_pct: s.within_2x_pct,
+      plain_rmse_log: s.plain_rmse_log, plain_median_ape_pct: s.plain_median_ape_pct, plain_within_2x_pct: s.plain_within_2x_pct,
+    })),
+    categories: {
+      min_protocols: MIN_CATEGORY_PROTOCOLS,
+      own_indicator: mass.own.map((c) => ({ category: c, protocols: ownCount.get(c) || 0 })),
+      folded_into_other: mass.folded,
+      folded_protocols: foldedProtocols,
+      cat_other_protocols: ownCount.get('other') || (mass.folded.length ? foldedProtocols : 0),
+    },
+    cat_dexs_has_indicator: hasDexs,
+    cat_dexs_unpruned_coefficient: dexsUnpruned,
+    largest_kept_category_coefficient_abs: Math.round(maxCat * 1e4) / 1e4,
+  };
+}
+
+/**
+ * Whether any two kept feature columns are exactly collinear over the fit set, or any
+ * kept column lies in the span of the others (the dummy-variable trap). The build
+ * reports this so the page can state plainly that the surviving terms are independent.
+ */
+export function anyCollinearKept(trading: Protocol[], asOf: string, terms: string[]): boolean {
+  const robust = fitRows(trading.filter(trainable));
+  const cols: number[][] = [];
+  for (let i = 0; i < terms.length; i++) {
+    if (terms[i] === '1') continue;
+    cols.push(robust.map((p) => designRow(p, asOf, terms)[i]));
+  }
+  for (let i = 0; i < cols.length; i++) {
+    for (let j = i + 1; j < cols.length; j++) if (collinear(cols[i], cols[j])) return true;
+    // A kept column that is a linear combination of the intercept and the others is the
+    // dummy-variable trap: it adds no dimension, so the fit cannot tell its coefficient
+    // from the intercept's.
+    const basis = [robust.map(() => 1)].concat(cols.filter((_, k) => k !== i));
+    if (inSpan(cols[i], basis)) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------

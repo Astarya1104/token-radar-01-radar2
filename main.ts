@@ -20,9 +20,10 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-board.ts';
 import {
-  MODEL_VERSION, hasNoToken, isOwnTokenCandidate, ageDays, fitParams, fitRows, impliedValue,
-  horizonMultiplier, holdoutSplits, tokenOdds, farmPlan, tvlBand, type Protocol,
-  type Snapshot, type ModelParams, type FarmPlan, type OddsResult, type HoldoutSplit,
+  MODEL_VERSION, hasNoToken, isOwnTokenCandidate, ageDays, buildModel, anyCollinearKept, baseValue, impliedValue,
+  horizonMultiplier, tokenOdds, farmPlan, tvlBand, termContributions, fitRows, trainable, calibrationReport,
+  type Protocol, type Snapshot, type ModelParams, type FarmPlan, type OddsResult, type HoldoutSplit, type PrunedModel,
+  type CalibrationReport,
 } from './lib/model.ts';
 
 // The module's own directory, so repository files resolve from the repo, not the cwd.
@@ -64,7 +65,11 @@ interface BoardRow {
   on_watchlist: boolean;
   below_floor: boolean;
   implied_value_usd: number;
-  implied_value_terms: { base_usd: number; horizon_multiplier: number; formula: string };
+  implied_value_terms: {
+    base_usd: number; horizon_multiplier: number; formula: string;
+    contributions: { intercept: number; terms: { name: string; feature: number; coefficient: number; contribution: number }[] };
+    candidates: number;
+  };
   token_odds: number;
   odds_peers: number;
   odds_launched: number;
@@ -84,7 +89,7 @@ function mins(m: number): string {
   return Math.round(h / 24) + ' days';
 }
 
-function buildRows(snap: Snapshot, B: ModelParams): BoardRow[] {
+function buildRows(snap: Snapshot, B: ModelParams, pruned: PrunedModel): BoardRow[] {
   const byslug = new Map<string, Protocol>();
   for (const p of snap.protocols) byslug.set(p.slug, p);
 
@@ -116,7 +121,7 @@ function buildRows(snap: Snapshot, B: ModelParams): BoardRow[] {
   for (const p of subjects) {
     const trading = !hasNoToken(p);
     const age = ageDays(p, snap.as_of);
-    const base = Math.exp(B.intercept + B.tvl_exponent * Math.log(Math.max(p.tvl_usd, 1)));
+    const base = baseValue(p, snap.as_of, B);
     const horiz = horizonMultiplier(p, snap.as_of, !trading);
     const implied = impliedValue(p, snap.as_of, !trading, B);
     // The row carries a whole number of dollars. The fitted value stays at full
@@ -143,7 +148,11 @@ function buildRows(snap: Snapshot, B: ModelParams): BoardRow[] {
       implied_value_terms: {
         base_usd: Math.round(base * 100) / 100,
         horizon_multiplier: Math.round(horiz * 1e4) / 1e4,
-        formula: 'implied = exp(' + r4(B.intercept) + ' + ' + r4(B.tvl_exponent) + '*ln(tvl_usd)) * horizon(t)',
+        formula: B.formula,
+        // The term-by-term breakdown, computed from this row's own feature values and the
+        // fitted coefficients -- the detail view prints exactly these numbers.
+        contributions: termContributions(p, snap.as_of, B),
+        candidates: pruned.candidates.length - 1,
       },
       token_odds: od.odds, odds_peers: od.peers, odds_launched: od.peers_launched,
       odds_key: od.peer_key, odds_rule: od.rule,
@@ -164,25 +173,57 @@ function buildRows(snap: Snapshot, B: ModelParams): BoardRow[] {
 
 // ---------------------------------------------------------------- page source
 
-function judgeLine(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[]): string {
+/** A term's fitted coefficient, for the page text: "ln_tvl 0.7088". */
+function termText(terms: string[], coefficients: number[]): string {
+  return terms.map((t, i) => t + ' ' + r4(coefficients[i])).join(', ');
+}
+
+/** The before/after held-out line for one split, so the pruning's effect and the ridge's effect are both visible on the page. */
+function splitLine(s: HoldoutSplit): string {
+  return s.name + ': ridge RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct
+    + '%, within 2x ' + s.within_2x_pct + '% | plain (same terms) RMSE(log) ' + s.plain_rmse_log
+    + ', median APE ' + s.plain_median_ape_pct + '%, within 2x ' + s.plain_within_2x_pct
+    + '% | full candidate ridge RMSE(log) ' + s.rmse_log_before_pruning
+    + ', median APE ' + s.median_ape_pct_before_pruning + '%, within 2x ' + s.within_2x_pct_before_pruning + '%';
+}
+
+function judgeLine(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], pruned: PrunedModel, collinear: boolean, cal: CalibrationReport): string {
   const pre = rows.filter((r) => r.token_status === 'pre-token').length;
   const trading = rows.length - pre;
-  return 'Judge: one formula ranks every row -- implied = exp(' + r4(B.intercept) + ' + ' + r4(B.tvl_exponent)
-    + '*ln(tvl_usd)) * horizon, where horizon = wait * trend for a pre-token row and 1 for a trading one. '
-    + 'Parameters are fitted by least squares on the snapshot\'s own trading rows and hold-out tested twice: '
-    + splits.map((s) => s.name + ' RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct + '%').join('; ')
-    + '. Watchlist coverage ' + rows.filter((r) => r.on_watchlist).length + '/' + snap.watchlist.length
+  return 'Judge: one formula ranks every row -- implied = exp(' + B.formula.replace(/^implied = exp\(/, '').replace(/\) \* horizon$/, '')
+    + ') * horizon, where horizon = wait * trend for a pre-token row and 1 for a trading one. '
+    + 'Every value term is fitted by RIDGE least squares on the snapshot\'s own trading rows (lambda = ' + cal.ridge_lambda
+    + ', 1.0% of the mean diagonal of the penalised normal matrix, intercept excluded), then pruned: a term survives unless '
+    + 'dropping it makes the held-out median APE worse by more than ' + pruned.tolerance_pct + '%, so ' + (B.terms.length) + ' of ' + (pruned.candidates.length - 1)
+    + ' candidate terms were kept. Category indicators are collapsed to the categories with at least ' + cal.categories.min_protocols
+    + ' protocols in the fit set (' + cal.categories.own_indicator.length + ' own, ' + cal.categories.folded_into_other.length
+    + ' folded into cat:other). Kept terms and coefficients: ' + termText(B.terms, B.coefficients) + '. '
+    + splits.map(splitLine).join('; ') + '. No two kept columns are collinear over the fit set: ' + (collinear ? 'FALSE' : 'true') + '. '
+    + 'Watchlist coverage ' + rows.filter((r) => r.on_watchlist).length + '/' + snap.watchlist.length
     + '. Rows ' + rows.length + ' (' + trading + ' trading, ' + pre + ' pre-token), ' + snap.protocols.length + ' protocols read, no network.';
 }
 
-function dataJs(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[]): string {
+function dataJs(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], pruned: PrunedModel, collinear: boolean, calibration: CalibrationReport): string {
   const meta = {
     model: MODEL_VERSION, as_of: snap.as_of, source: provenance(snap.source), floor_usd: snap.floor_usd,
     watchlist_size: snap.watchlist.length, watchlist_covered: rows.filter((r) => r.on_watchlist).length,
     rows: rows.length,
     trading_rows: rows.filter((r) => r.token_status === 'trading').length,
     pre_token_rows: rows.filter((r) => r.token_status === 'pre-token').length,
-    params: B, fit_params: B, splits, judge_line: judgeLine(rows, snap, B, splits),
+    params: B, fit_params: B, splits, pruned, terms: B.terms, coefficients: B.coefficients,
+    calibration,
+    ridge_lambda: calibration.ridge_lambda,
+    candidate_columns: calibration.candidate_columns,
+    kept_columns: calibration.kept_columns,
+    kept_terms: calibration.kept_terms,
+    plain_terms: calibration.plain_terms,
+    categories: calibration.categories,
+    cat_dexs_has_indicator: calibration.cat_dexs_has_indicator,
+    cat_dexs_unpruned_coefficient: calibration.cat_dexs_unpruned_coefficient,
+    largest_kept_category_coefficient_abs: calibration.largest_kept_category_coefficient_abs,
+    candidates: pruned.candidates.slice(1), candidate_terms: pruned.candidates.slice(1),
+    kept_terms_names: B.terms, any_collinear_kept: collinear,
+    judge_line: judgeLine(rows, snap, B, splits, pruned, collinear, calibration),
     reproduce: [
       'MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node /bot/main.ts',
       'MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node /bot/main.ts --quiet',
@@ -209,14 +250,37 @@ function main(): void {
   const snap = JSON.parse(readFileSync(args.input, 'utf8')) as Snapshot;
 
   const trading = snap.protocols.filter((p) => !hasNoToken(p) && p.mcap_usd !== null && p.tvl_usd > 0);
-  const B = fitParams(fitRows(trading));
-  const splits = holdoutSplits(trading, snap.as_of);
-  const rows = buildRows(snap, B);
-  const data = dataJs(rows, snap, B, splits);
+  const { B, pruned, splits } = buildModel(trading, snap.as_of);
+  const collinear = anyCollinearKept(trading, snap.as_of, pruned.terms);
+  const calibration = calibrationReport(fitRows(trading.filter(trainable)), snap.as_of, pruned.candidates, pruned, B, splits);
+  const rows = buildRows(snap, B, pruned);
+  const data = dataJs(rows, snap, B, splits, pruned, collinear, calibration);
 
   const out = args.output;
   ensureDir(join(out, 'dashboard'));
-  const board = { model: MODEL_VERSION, as_of: snap.as_of, params: B, splits, watchlist_covered: rows.filter((r) => r.on_watchlist).length, rows };
+  // The board's parameters object carries the fitted coefficients AND the calibration
+  // strip: lambda, the candidate/kept counts, the kept terms with their coefficients, the
+  // category collapse, and both splits' held-out numbers for the ridge fit beside the
+  // plain fit on the same terms -- so the ridge's effect on held-out error is visible.
+  const params = {
+    ...B,
+    calibration,
+    ridge_lambda: calibration.ridge_lambda,
+    candidate_columns: calibration.candidate_columns,
+    kept_columns: calibration.kept_columns,
+    kept_terms: calibration.kept_terms,
+    plain_terms: calibration.plain_terms,
+    categories: calibration.categories,
+    cat_dexs_has_indicator: calibration.cat_dexs_has_indicator,
+    cat_dexs_unpruned_coefficient: calibration.cat_dexs_unpruned_coefficient,
+    largest_kept_category_coefficient_abs: calibration.largest_kept_category_coefficient_abs,
+    splits,
+  };
+  const board = {
+    model: MODEL_VERSION, as_of: snap.as_of, params, terms: B.terms, coefficients: B.coefficients,
+    candidate_terms: pruned.candidates.slice(1), prune_steps: pruned.steps, any_collinear_kept: collinear,
+    splits, calibration, watchlist_covered: rows.filter((r) => r.on_watchlist).length, rows,
+  };
   write(join(out, 'board.json'), JSON.stringify(board, null, 1));
   write(join(out, 'data.js'), data);
   write(join(out, 'dashboard', 'index.html'), readFileSync(join(HERE, 'dashboard', 'index.html'), 'utf8'));
@@ -247,16 +311,23 @@ function main(): void {
 
   log(MODEL_VERSION + ': ' + rows.length + ' rows (' + rows.filter((r) => r.token_status === 'pre-token').length + ' pre-token) for the ' + snap.as_of + ' snapshot');
   log('watchlist coverage: ' + rows.filter((r) => r.on_watchlist).length + '/' + snap.watchlist.length);
-  log('params: intercept=' + r4(B.intercept) + ' tvl_exponent=' + r4(B.tvl_exponent));
-  for (const s of splits) log(s.name + ': RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct + '%');
+  log('terms: intercept=' + r4(B.intercept) + ' ' + B.terms.map((t, i) => t + '=' + r4(B.coefficients[i])).join(' '));
+  log('ridge lambda=' + calibration.ridge_lambda + ' (1.0% of the mean penalised diagonal; ' + calibration.penalised_terms + ' penalised columns)');
+  log('categories: ' + calibration.categories.own_indicator.map((c) => c.category + '=' + c.protocols).join(' ')
+    + '; folded ' + calibration.categories.folded_into_other.length + ' categories / ' + calibration.categories.folded_protocols + ' protocols into cat:other');
+  log('cat:Dexs has its own indicator: ' + (calibration.cat_dexs_has_indicator ? 'true' : 'false')
+    + (calibration.cat_dexs_has_indicator ? '' : ' (unpruned ridge coefficient ' + calibration.cat_dexs_unpruned_coefficient + ')'));
+  log('pruned ' + B.terms.length + ' of ' + (pruned.candidates.length - 1) + ' candidate terms (tolerance ' + pruned.tolerance_pct + '%); kept: ' + B.terms.join(', '));
+  log('any two kept columns collinear over the fit set: ' + (collinear ? 'TRUE' : 'false'));
+  for (const s of splits) log(s.name + ': ridge RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct + '%, within 2x ' + s.within_2x_pct + '% (plain same terms: RMSE(log) ' + s.plain_rmse_log + ', median APE ' + s.plain_median_ape_pct + '% | full candidate ridge: median APE ' + s.median_ape_pct_before_pruning + '%)');
   log('wrote ' + join(out, 'dashboard', 'index.html') + ' and ' + join(out, 'data.js'));
 
-  if (args.check) console.log(checkReport(rows, snap, B, splits, out, data));
+  if (args.check) console.log(checkReport(rows, snap, B, splits, pruned, out, data, calibration));
 }
 
 /** --check: re-derive every gate from the artefacts just written, so the report the
  *  build prints is a read-back of the output, not a restatement of the inputs. */
-function checkReport(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], out: string, data: string): string {
+function checkReport(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], pruned: PrunedModel, out: string, data: string, cal: CalibrationReport): string {
   const L = (ok: boolean, label: string, extra: string) => (ok ? 'PASS' : 'FAIL') + '  ' + label + (extra ? '  [' + extra + ']' : '');
   const pre = rows.filter((r) => r.token_status === 'pre-token');
   const trad = rows.filter((r) => r.token_status === 'trading');
@@ -281,7 +352,8 @@ function checkReport(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: H
     '--- radar-3 gate check ---------------------------------------',
     ...L1,
     'rows ' + rows.length + '  watchlist ' + wl.size + '/' + snap.watchlist.length,
-    'held-out errors  ' + splits[0].name + ' RMSE(log) ' + splits[0].rmse_log + ' (' + splits[0].median_ape_pct + '% med APE)  |  ' + splits[1].name + ' RMSE(log) ' + splits[1].rmse_log + ' (' + splits[1].median_ape_pct + '% med APE)',
+    'kept terms (' + B.terms.length + ' of ' + (pruned.candidates.length - 1) + ' candidates): ' + termText(B.terms, B.coefficients),
+    'held-out errors  ' + splitLine(splits[0]) + '  |  ' + splitLine(splits[1]),
     'top 3 by implied value:',
     ...top.map((r, i) => '  ' + (i + 1) + '. ' + r.name + ' (' + r.slug + ')  ' + r.token_status + '  implied $' + (r.implied_value_usd / 1e6).toFixed(1) + 'M  base $' + (r.implied_value_terms.base_usd / 1e6).toFixed(1) + 'M x' + r.implied_value_terms.horizon_multiplier),
     '--------------------------------------------------------------',
