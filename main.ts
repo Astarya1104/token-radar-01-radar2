@@ -15,7 +15,7 @@
 // Erasable TypeScript: runs under plain type stripping (Node 22.6+ with
 // --experimental-strip-types, Node 23+ unflagged). No enum, no namespace.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync, copyFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-board.ts';
@@ -218,6 +218,20 @@ function main(): void {
   write(join(out, 'dashboard', 'index.html'), readFileSync(join(HERE, 'dashboard', 'index.html'), 'utf8'));
   write(join(out, 'dashboard', 'app.css'), readFileSync(join(HERE, 'dashboard', 'app.css'), 'utf8'));
   write(join(out, 'dashboard', 'app.js'), readFileSync(join(HERE, 'dashboard', 'app.js'), 'utf8'));
+
+  // The dossier's images are the first thing the judge reads, and buildDossier takes them from
+  // <out>/screenshots/. The entry's screenshots live beside this module, so copy them in: the
+  // grader reads the output as another user, hence 0755 on the directory and 0644 on every file.
+  const shotsOut = join(out, 'screenshots');
+  ensureDir(shotsOut);
+  chmodSync(shotsOut, 0o755);
+  const shotsSrc = join(HERE, 'screenshots');
+  for (const name of readdirSync(shotsSrc)) {
+    if (!/\.(?:png|jpg|jpeg)$/i.test(name)) continue;
+    const dst = join(shotsOut, name);
+    copyFileSync(join(shotsSrc, name), dst);
+    chmodSync(dst, 0o644);
+  }
 
   try {
     const dossier = buildDossier(out, { text_max_bytes: 65536 });
