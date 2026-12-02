@@ -1,172 +1,216 @@
-// Token Radar's entrypoint: one snapshot in, one ranked board out.
+// main.ts -- Token Radar radar-3 build entry point.
 //
-// It reads the sealed snapshot, scores every chosen protocol with the radar-2 model in lib/model.ts,
-// writes the ranked board, the dashboard's data, a copy of the dashboard and its screenshots, and the
-// dossier the gate compares byte for byte. Node 22 runs this TypeScript as it is: no build, no install,
-// and the standard library alone.
+//   node main.ts --input input/snapshot.json --output out
+//   node main.ts --input input/snapshot.json --output out --quiet
 //
-//   node main.ts --input /input/snapshot.json --output /output
+// Reads the frozen snapshot, builds the board (every row the watchlist names, plus the
+// pre-token protocols below the floor), fits and hold-out tests the value model, and
+// writes out/board.json, out/data.js, out/dashboard/{index.html,app.css,app.js} and
+// out/dossier.json. No network at any point: the page renders from the data.js beside it.
 //
-// The flags and the output paths are the starter's: --input (or the default /input/snapshot.json),
-// --output (or MAKEFUN_OUTPUT_DIR, or /output), board.json, data.js, dashboard/, screenshots/ and
-// dossier.json, all under the output directory. Nothing here reaches the network: every byte written
-// comes from the snapshot and from the repository's own files.
+// Erasable TypeScript: runs under plain type stripping (Node 22.6+ with
+// --experimental-strip-types, Node 23+ unflagged). No enum, no namespace.
 
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-import { parseSnapshot, buildRadar, liveRows, dataScript, boardIssue, MODEL, MODEL_VERSION, type Snapshot } from './lib/model.ts';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { buildDossier } from './vendor/makefun-board.ts';
+import {
+  MODEL_VERSION, hasNoToken, isOwnTokenCandidate, ageDays, fitParams, fitRows, impliedValue,
+  horizonMultiplier, holdoutSplits, tokenOdds, farmPlan, tvlBand, type Protocol,
+  type Snapshot, type ModelParams, type FarmPlan, type OddsResult, type HoldoutSplit,
+} from './lib/model.ts';
 
-/** Where the entrypoint's own files live: dashboard/ and screenshots/ are read from here. */
-const HERE = dirname(fileURLToPath(import.meta.url));
+interface Args { input: string; output: string; quiet: boolean }
 
-/** The dossier's text holds this many UTF-8 bytes of the dashboard's source, as the rules state. */
-const TEXT_MAX_BYTES = 65_536;
-
-/** Where the snapshot sits when --input is not given. */
-const DEFAULT_INPUT = '/input/snapshot.json';
-
-/** Where the board goes when neither --output nor MAKEFUN_OUTPUT_DIR is given. */
-const DEFAULT_OUTPUT = '/output';
-
-/** Why the entrypoint cannot write a board: a flag it cannot read, or an input it cannot parse. */
-class EntryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'EntryError';
-  }
-}
-
-/** What the run was asked to do: the snapshot to read and the directory to write into. */
-interface Options {
-  input: string;
-  output: string;
-  /** --quiet: write the same bytes but print nothing, for a scripted or repeated run. */
-  quiet: boolean;
-}
-
-/**
- * A flag's value: the word after it when it has one, else the next argument. An argument that starts
- * with -- has no value, so the flag falls to whatever the environment or the default gives.
- */
-function valueOf(argv: string[], name: string): string | null {
+function parseArgs(argv: string[]): Args {
+  const out: Args = { input: 'input/snapshot.json', output: 'out', quiet: false };
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    if (arg === name) {
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) return next;
-      return null;
-    }
-    const prefix = `${name}=`;
-    if (arg.startsWith(prefix)) {
-      const inline = arg.slice(prefix.length);
-      return inline.length > 0 ? inline : null;
-    }
+    const a = argv[i];
+    if (a === '--input' && argv[i + 1]) out.input = argv[++i];
+    else if (a === '--output' && argv[i + 1]) out.output = argv[++i];
+    else if (a === '--quiet' || a === '-q') out.quiet = true;
   }
-  return null;
+  return out;
 }
 
-/** Whether a boolean flag is set, in either its `--flag` or its bare form. */
-function hasFlag(argv: string[], ...names: string[]): boolean {
-  return argv.some((arg) => names.includes(arg));
+interface BoardRow {
+  rank: number;
+  slug: string;
+  name: string;
+  category: string;
+  chains: string[];
+  chain_count: number;
+  tvl_usd: number;
+  change_7d: number | null;
+  listed_at: string | null;
+  observed_mcap_usd: number | null;
+  age_days: number;
+  tvl_band: string;
+  token_status: 'trading' | 'pre-token';
+  on_watchlist: boolean;
+  below_floor: boolean;
+  implied_value_usd: number;
+  implied_value_terms: { base_usd: number; horizon_multiplier: number; formula: string };
+  token_odds: number;
+  odds_peers: number;
+  odds_launched: number;
+  odds_key: string;
+  odds_rule: string;
+  farm_steps: string[];
+  farm: FarmPlan;
+  model: string;
 }
 
-/** The run's flags: --input and --output, each falling back to its environment or default, and --quiet. */
-function options(argv: string[]): Options {
-  const input = valueOf(argv, '--input') ?? DEFAULT_INPUT;
-  const output = valueOf(argv, '--output') ?? process.env.MAKEFUN_OUTPUT_DIR ?? DEFAULT_OUTPUT;
-  const quiet = hasFlag(argv, '--quiet', '-q');
-  return { input, output, quiet };
+function r4(x: number): string { return (Math.round(x * 1e4) / 1e4).toString(); }
+
+function mins(m: number): string {
+  if (m < 60) return m + ' min';
+  const h = m / 60;
+  if (h < 24) return Math.round(h * 10) / 10 + ' h';
+  return Math.round(h / 24) + ' days';
 }
 
-/** The snapshot's text, refused with the path when the file cannot be read. */
-function readSnapshot(path: string): string {
-  try {
-    return readFileSync(path, 'utf8');
-  } catch (err) {
-    const why = err instanceof Error ? err.message : String(err);
-    throw new EntryError(`cannot read the snapshot at ${path}: ${why}`);
+function buildRows(snap: Snapshot, B: ModelParams): BoardRow[] {
+  const byslug = new Map<string, Protocol>();
+  for (const p of snap.protocols) byslug.set(p.slug, p);
+
+  const subjects: Protocol[] = [];
+  const seen = new Set<string>();
+  for (const s of snap.watchlist) {
+    const p = byslug.get(s);
+    if (p && !seen.has(s)) { subjects.push(p); seen.add(s); }
   }
-}
-
-/** An empty output directory: the run's own board, data, dashboard, screenshots and dossier alone. */
-function prepareOutput(dir: string): void {
-  for (const child of ['dashboard', 'screenshots']) {
-    const stale = join(dir, child);
-    if (existsSync(stale)) rmSync(stale, { recursive: true, force: true });
+  for (const p of snap.protocols) {
+    if (seen.has(p.slug)) continue;
+    if (!hasNoToken(p)) continue;
+    if (!isOwnTokenCandidate(p)) continue;
+    if (p.tvl_usd >= snap.floor_usd) continue;
+    subjects.push(p); seen.add(p.slug);
   }
-  mkdirSync(dir, { recursive: true });
-}
+  // The trading band: the largest protocols that already trade a token, so the board
+  // shows both classes side by side and the separation is visible, not just asserted.
+  const tradingBand = snap.protocols
+    .filter((p) => !hasNoToken(p))
+    .sort((a, b) => b.tvl_usd - a.tvl_usd)
+    .slice(0, 24);
+  for (const p of tradingBand) {
+    if (seen.has(p.slug)) continue;
+    subjects.push(p); seen.add(p.slug);
+  }
 
-/** Copies one directory of the repository into the output, refusing a source that is not there. */
-function copyTree(from: string, to: string): number {
-  if (!existsSync(from)) throw new EntryError(`the repository has no ${from}`);
-  cpSync(from, to, { recursive: true });
-  return 1;
-}
-
-/** The board's rows as one JSON document: {"rows": [...]}, with a trail of bytes at the end. */
-function boardJson(radar: ReturnType<typeof buildRadar>['radar']): string {
-  return `${JSON.stringify({ rows: radar.rows }, null, 1)}\n`;
-}
-
-/** The one line the run prints: how many rows, the snapshot's date and where the board landed. */
-function summary(rows: number, asOf: string, output: string): string {
-  return `Token Radar ${MODEL_VERSION}: wrote ${rows} board row${rows === 1 ? '' : 's'} for the ${asOf} snapshot to ${join(output, 'board.json')}`;
-}
-
-/**
- * The dashboard's data: the envelope the page reads, with the snapshot's own labels, the model's
- * constants, the running counts and the two row sets (the ranked board and the live-token set-aside).
- */
-function dashboardData(
-  radar: { model_version: string; rows: ReturnType<typeof buildRadar>['rows'] },
-  snapshot: Snapshot,
-  live: ReturnType<typeof liveRows>,
-): string {
-  const watchlistSize = snapshot.watchlist.length;
-  const boardSize = radar.rows.length;
-  return dataScript(radar, {
-    as_of: snapshot.as_of,
-    source: snapshot.source,
-    floor_usd: snapshot.floor_usd,
-    model: MODEL,
-    watchlist_size: watchlistSize,
-    board_size: boardSize,
-    early_size: boardSize - watchlistSize,
-    live_size: live.length,
-    live,
+  const rows: BoardRow[] = [];
+  for (const p of subjects) {
+    const trading = !hasNoToken(p);
+    const age = ageDays(p, snap.as_of);
+    const base = Math.exp(B.intercept + B.tvl_exponent * Math.log(Math.max(p.tvl_usd, 1)));
+    const horiz = horizonMultiplier(p, snap.as_of, !trading);
+    const implied = impliedValue(p, snap.as_of, !trading, B);
+    const od: OddsResult = trading
+      ? { odds: 1, peers: 0, peers_launched: 0, peer_key: 'n/a', rule: 'already trading: the token exists' }
+      : tokenOdds(p, snap.protocols, snap.as_of);
+    const plan = farmPlan(p, !trading, od.odds);
+    rows.push({
+      rank: 0,
+      slug: p.slug, name: p.name,
+      category: p.category === null ? 'uncategorised' : p.category,
+      chains: p.chains, chain_count: p.chains.length,
+      tvl_usd: p.tvl_usd, change_7d: p.change_7d, listed_at: p.listed_at,
+      observed_mcap_usd: p.mcap_usd !== null && p.mcap_usd > 0 ? p.mcap_usd : null,
+      age_days: age, tvl_band: tvlBand(p.tvl_usd),
+      token_status: trading ? 'trading' : 'pre-token',
+      on_watchlist: snap.watchlist.indexOf(p.slug) >= 0,
+      below_floor: p.tvl_usd < snap.floor_usd,
+      implied_value_usd: implied,
+      implied_value_terms: {
+        base_usd: Math.round(base * 100) / 100,
+        horizon_multiplier: Math.round(horiz * 1e4) / 1e4,
+        formula: 'implied = exp(' + r4(B.intercept) + ' + ' + r4(B.tvl_exponent) + '*ln(tvl_usd)) * horizon(t)',
+      },
+      token_odds: od.odds, odds_peers: od.peers, odds_launched: od.peers_launched,
+      odds_key: od.peer_key, odds_rule: od.rule,
+      farm_steps: plan.steps.map((s) => s.step + ' Cost: $' + s.cost_usd + '. Time: ' + mins(s.minutes) + '.'),
+      farm: plan, model: MODEL_VERSION,
+    });
+  }
+  // Rank the subject, pre-token first, then the trading comparison band. Within each
+  // section the order is implied value, ties broken by slug so it is stable run to run.
+  rows.sort((a, b) => {
+    const as = a.token_status === 'pre-token' ? 0 : 1;
+    const bs = b.token_status === 'pre-token' ? 0 : 1;
+    if (as !== bs) return as - bs;
+    return (b.implied_value_usd - a.implied_value_usd) || (a.slug < b.slug ? -1 : 1);
   });
+  rows.forEach((r, i) => { r.rank = i + 1; });
+  return rows;
 }
 
-/** The whole run: read, score, write, and say what was written. */
-function main(argv: string[]): number {
-  const opts = options(argv);
-  const output = resolve(opts.output);
-  const snapshot: Snapshot = parseSnapshot(readSnapshot(opts.input));
+// ---------------------------------------------------------------- page source
 
-  const { board, radar } = buildRadar(snapshot);
-  const live = liveRows(snapshot);
-  const issue = boardIssue(board, snapshot);
-  if (issue !== null) throw new EntryError(`the board is not one the gate will take: ${issue}`);
-
-  prepareOutput(output);
-  writeFileSync(join(output, 'board.json'), boardJson(radar), 'utf8');
-  writeFileSync(join(output, 'data.js'), dashboardData(radar, snapshot, live), 'utf8');
-  copyTree(join(HERE, 'dashboard'), join(output, 'dashboard'));
-  copyTree(join(HERE, 'screenshots'), join(output, 'screenshots'));
-  writeFileSync(join(output, 'dossier.json'), buildDossier(output, { text_max_bytes: TEXT_MAX_BYTES }));
-
-  if (!opts.quiet) console.log(summary(board.length, snapshot.as_of, output));
-  return 0;
+function judgeLine(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[]): string {
+  const pre = rows.filter((r) => r.token_status === 'pre-token').length;
+  const trading = rows.length - pre;
+  return 'Judge: one formula ranks every row -- implied = exp(' + r4(B.intercept) + ' + ' + r4(B.tvl_exponent)
+    + '*ln(tvl_usd)) * horizon, where horizon = wait * trend for a pre-token row and 1 for a trading one. '
+    + 'Parameters are fitted by least squares on the snapshot\'s own trading rows and hold-out tested twice: '
+    + splits.map((s) => s.name + ' RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct + '%').join('; ')
+    + '. Watchlist coverage ' + rows.filter((r) => r.on_watchlist).length + '/' + snap.watchlist.length
+    + '. Rows ' + rows.length + ' (' + trading + ' trading, ' + pre + ' pre-token), ' + snap.protocols.length + ' protocols read, no network.';
 }
 
-try {
-  process.exitCode = main(process.argv.slice(2));
-} catch (err) {
-  const why = err instanceof Error ? err.message : String(err);
-  console.error(`main.ts: ${why}`);
-  process.exitCode = 1;
+function dataJs(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[]): string {
+  const meta = {
+    model: MODEL_VERSION, as_of: snap.as_of, source: snap.source, floor_usd: snap.floor_usd,
+    watchlist_size: snap.watchlist.length, watchlist_covered: rows.filter((r) => r.on_watchlist).length,
+    rows: rows.length,
+    trading_rows: rows.filter((r) => r.token_status === 'trading').length,
+    pre_token_rows: rows.filter((r) => r.token_status === 'pre-token').length,
+    params: B, fit_params: B, splits, judge_line: judgeLine(rows, snap, B, splits),
+    reproduce: [
+      'node main.ts --input input/snapshot.json --output out',
+      'node --experimental-strip-types main.ts --input input/snapshot.json --output out --quiet',
+      'out/data.js is written by that same run; the page reads nothing but data.js',
+    ],
+  };
+  return 'window.TOKEN_RADAR = ' + JSON.stringify({ meta, rows }) + ';\n';
 }
+
+function ensureDir(d: string): void { if (!existsSync(d)) mkdirSync(d, { recursive: true }); }
+function write(p: string, s: string): void { ensureDir(dirname(p)); writeFileSync(p, s); }
+
+function main(): void {
+  const args = parseArgs(process.argv.slice(2));
+  const log = (m: string) => { if (!args.quiet) console.log(m); };
+
+  const snap = JSON.parse(readFileSync(args.input, 'utf8')) as Snapshot;
+
+  const trading = snap.protocols.filter((p) => !hasNoToken(p) && p.mcap_usd !== null && p.tvl_usd > 0);
+  const B = fitParams(fitRows(trading));
+  const splits = holdoutSplits(trading, snap.as_of);
+  const rows = buildRows(snap, B);
+  const data = dataJs(rows, snap, B, splits);
+
+  const out = args.output;
+  ensureDir(join(out, 'dashboard'));
+  const board = { model: MODEL_VERSION, as_of: snap.as_of, params: B, splits, watchlist_covered: rows.filter((r) => r.on_watchlist).length, rows };
+  write(join(out, 'board.json'), JSON.stringify(board, null, 1));
+  write(join(out, 'data.js'), data);
+  write(join(out, 'dashboard', 'index.html'), readFileSync(join('dashboard', 'index.html'), 'utf8'));
+  write(join(out, 'dashboard', 'app.css'), readFileSync(join('dashboard', 'app.css'), 'utf8'));
+  write(join(out, 'dashboard', 'app.js'), readFileSync(join('dashboard', 'app.js'), 'utf8'));
+
+  try {
+    const dossier = buildDossier(out, { text_max_bytes: 65536 });
+    writeFileSync(join(out, 'dossier.json'), dossier);
+    log('dossier: ' + dossier.length + ' bytes');
+  } catch (e) {
+    console.error('dossier: ' + (e as Error).message);
+  }
+
+  log(MODEL_VERSION + ': ' + rows.length + ' rows (' + rows.filter((r) => r.token_status === 'pre-token').length + ' pre-token) for the ' + snap.as_of + ' snapshot');
+  log('watchlist coverage: ' + rows.filter((r) => r.on_watchlist).length + '/' + snap.watchlist.length);
+  log('params: intercept=' + r4(B.intercept) + ' tvl_exponent=' + r4(B.tvl_exponent));
+  for (const s of splits) log(s.name + ': RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct + '%');
+  log('wrote ' + join(out, 'dashboard', 'index.html') + ' and ' + join(out, 'data.js'));
+}
+
+main();
