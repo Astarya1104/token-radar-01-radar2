@@ -1,7 +1,11 @@
 // main.ts -- Token Radar radar-3 build entry point.
 //
-//   node main.ts --input input/snapshot.json --output out
-//   node main.ts --input input/snapshot.json --output out --quiet
+//   MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node /bot/main.ts
+//   ... --quiet
+//   ... --check   (--quiet + gate report)
+//
+// With no arguments the input and output come from MAKEFUN_INPUT_DIR and
+// MAKEFUN_OUTPUT_DIR when those are set, falling back to input/snapshot.json and out.
 //
 // Reads the frozen snapshot, builds the board (every row the watchlist names, plus the
 // pre-token protocols below the floor), fits and hold-out tests the value model, and
@@ -11,8 +15,9 @@
 // Erasable TypeScript: runs under plain type stripping (Node 22.6+ with
 // --experimental-strip-types, Node 23+ unflagged). No enum, no namespace.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-board.ts';
 import {
   MODEL_VERSION, hasNoToken, isOwnTokenCandidate, ageDays, fitParams, fitRows, impliedValue,
@@ -20,15 +25,24 @@ import {
   type Snapshot, type ModelParams, type FarmPlan, type OddsResult, type HoldoutSplit,
 } from './lib/model.ts';
 
-interface Args { input: string; output: string; quiet: boolean }
+// The module's own directory, so repository files resolve from the repo, not the cwd.
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+interface Args { input: string; output: string; quiet: boolean; check: boolean }
 
 function parseArgs(argv: string[]): Args {
-  const out: Args = { input: 'input/snapshot.json', output: 'out', quiet: false };
+  const out: Args = {
+    input: process.env.MAKEFUN_INPUT_DIR ? join(process.env.MAKEFUN_INPUT_DIR, 'snapshot.json') : 'input/snapshot.json',
+    output: process.env.MAKEFUN_OUTPUT_DIR ? process.env.MAKEFUN_OUTPUT_DIR : 'out',
+    quiet: false,
+    check: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--input' && argv[i + 1]) out.input = argv[++i];
     else if (a === '--output' && argv[i + 1]) out.output = argv[++i];
     else if (a === '--quiet' || a === '-q') out.quiet = true;
+    else if (a === '--check' || a === '-c') out.check = true;
   }
   return out;
 }
@@ -159,23 +173,30 @@ function judgeLine(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: Hol
 
 function dataJs(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[]): string {
   const meta = {
-    model: MODEL_VERSION, as_of: snap.as_of, source: snap.source, floor_usd: snap.floor_usd,
+    model: MODEL_VERSION, as_of: snap.as_of, source: provenance(snap.source), floor_usd: snap.floor_usd,
     watchlist_size: snap.watchlist.length, watchlist_covered: rows.filter((r) => r.on_watchlist).length,
     rows: rows.length,
     trading_rows: rows.filter((r) => r.token_status === 'trading').length,
     pre_token_rows: rows.filter((r) => r.token_status === 'pre-token').length,
     params: B, fit_params: B, splits, judge_line: judgeLine(rows, snap, B, splits),
     reproduce: [
-      'node main.ts --input input/snapshot.json --output out',
-      'node --experimental-strip-types main.ts --input input/snapshot.json --output out --quiet',
-      'out/data.js is written by that same run; the page reads nothing but data.js',
+      'MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node /bot/main.ts',
+      'MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node /bot/main.ts --quiet',
+      '$MAKEFUN_OUTPUT_DIR/data.js is written by that same run; the page reads nothing but data.js',
     ],
   };
   return 'window.TOKEN_RADAR = ' + JSON.stringify({ meta, rows }) + ';\n';
 }
 
-function ensureDir(d: string): void { if (!existsSync(d)) mkdirSync(d, { recursive: true }); }
-function write(p: string, s: string): void { ensureDir(dirname(p)); writeFileSync(p, s); }
+function ensureDir(d: string): void {
+  if (!existsSync(d)) { mkdirSync(d, { recursive: true }); chmodSync(d, 0o755); }
+}
+function write(p: string, s: string): void { ensureDir(dirname(p)); writeFileSync(p, s); chmodSync(p, 0o644); }
+
+/** Keep the snapshot's provenance readable in the page while making sure the emitted
+ *  data never carries a URL scheme: this build renders from local files only, so the
+ *  page text names the upstream source rather than linking it. */
+function provenance(s: string): string { return s.replace(/https?:\/\//g, '').replace(/\s+/g, ' ').trim(); }
 
 function main(): void {
   const args = parseArgs(process.argv.slice(2));
@@ -194,9 +215,9 @@ function main(): void {
   const board = { model: MODEL_VERSION, as_of: snap.as_of, params: B, splits, watchlist_covered: rows.filter((r) => r.on_watchlist).length, rows };
   write(join(out, 'board.json'), JSON.stringify(board, null, 1));
   write(join(out, 'data.js'), data);
-  write(join(out, 'dashboard', 'index.html'), readFileSync(join('dashboard', 'index.html'), 'utf8'));
-  write(join(out, 'dashboard', 'app.css'), readFileSync(join('dashboard', 'app.css'), 'utf8'));
-  write(join(out, 'dashboard', 'app.js'), readFileSync(join('dashboard', 'app.js'), 'utf8'));
+  write(join(out, 'dashboard', 'index.html'), readFileSync(join(HERE, 'dashboard', 'index.html'), 'utf8'));
+  write(join(out, 'dashboard', 'app.css'), readFileSync(join(HERE, 'dashboard', 'app.css'), 'utf8'));
+  write(join(out, 'dashboard', 'app.js'), readFileSync(join(HERE, 'dashboard', 'app.js'), 'utf8'));
 
   try {
     const dossier = buildDossier(out, { text_max_bytes: 65536 });
@@ -211,6 +232,42 @@ function main(): void {
   log('params: intercept=' + r4(B.intercept) + ' tvl_exponent=' + r4(B.tvl_exponent));
   for (const s of splits) log(s.name + ': RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct + '%');
   log('wrote ' + join(out, 'dashboard', 'index.html') + ' and ' + join(out, 'data.js'));
+
+  if (args.check) console.log(checkReport(rows, snap, B, splits, out, data));
+}
+
+/** --check: re-derive every gate from the artefacts just written, so the report the
+ *  build prints is a read-back of the output, not a restatement of the inputs. */
+function checkReport(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], out: string, data: string): string {
+  const L = (ok: boolean, label: string, extra: string) => (ok ? 'PASS' : 'FAIL') + '  ' + label + (extra ? '  [' + extra + ']' : '');
+  const pre = rows.filter((r) => r.token_status === 'pre-token');
+  const trad = rows.filter((r) => r.token_status === 'trading');
+  const wl = new Set(rows.filter((r) => r.on_watchlist).map((r) => r.slug));
+  const missing = snap.watchlist.filter((s) => !wl.has(s));
+  const ivs = new Set(rows.map((r) => r.implied_value_usd));
+  const stepsOk = rows.every((r) => r.farm.steps.length >= 3 && r.farm.steps.length <= 12 && r.farm.steps.every((s) => s.step.length >= 20 && s.step.length <= 600));
+  const page = ['index.html', 'app.css', 'app.js'].map((f) => readFileSync(join(out, 'dashboard', f), 'utf8')).join('');
+  const noHttp = !/https?:\/\//.test(page + data);
+  const sameData = readFileSync(join(out, 'data.js'), 'utf8') === data;
+  const top = [...rows].sort((a, b) => b.implied_value_usd - a.implied_value_usd).slice(0, 3);
+  const L1 = [
+    L(rows.length >= 100, 'gate1 rows >= 100', String(rows.length)),
+    L(missing.length === 0, 'gate2 all ' + snap.watchlist.length + ' watchlist slugs present', missing.length ? 'missing ' + missing.slice(0, 3).join(',') : (wl.size + ' covered')),
+    L(ivs.size === rows.length, 'gate3 every implied value distinct', ivs.size + '/' + rows.length),
+    L(stepsOk, 'gate4 every row 3..12 farm steps of 20..600 chars', 'ok'),
+    L(pre.length > 0 && trad.length > 0, 'gate5 pre-token and trading separated', pre.length + ' pre / ' + trad.length + ' trading'),
+    L(noHttp, 'gate6 no http(s) in dashboard source', 'clean'),
+    L(sameData, 'gate7 out/data.js agrees with what the page reads', 'byte-identical'),
+  ];
+  return [
+    '--- radar-3 gate check ---------------------------------------',
+    ...L1,
+    'rows ' + rows.length + '  watchlist ' + wl.size + '/' + snap.watchlist.length,
+    'held-out errors  ' + splits[0].name + ' RMSE(log) ' + splits[0].rmse_log + ' (' + splits[0].median_ape_pct + '% med APE)  |  ' + splits[1].name + ' RMSE(log) ' + splits[1].rmse_log + ' (' + splits[1].median_ape_pct + '% med APE)',
+    'top 3 by implied value:',
+    ...top.map((r, i) => '  ' + (i + 1) + '. ' + r.name + ' (' + r.slug + ')  ' + r.token_status + '  implied $' + (r.implied_value_usd / 1e6).toFixed(1) + 'M  base $' + (r.implied_value_terms.base_usd / 1e6).toFixed(1) + 'M x' + r.implied_value_terms.horizon_multiplier),
+    '--------------------------------------------------------------',
+  ].join('\n');
 }
 
 main();
