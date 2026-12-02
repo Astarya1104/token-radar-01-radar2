@@ -180,14 +180,28 @@
   function statsBar() {
     var pre = ROWS.filter(function (r) { return r.token_status === 'pre-token'; }).length;
     var s = M.splits, hi = ROWS.reduce(function (a, b) { return b.implied_value_usd > a.implied_value_usd ? b : a; });
+    // Every held-out figure is printed WITH the count of held-out rows it was measured over:
+    // the split's test side is small by construction, so no held-out number stands alone.
     function splitCell(label, sp) {
-      var after = 'pruned RMSE log ' + sp.rmse_log + ' \u00b7 med APE ' + sp.median_ape_pct + '% \u00b7 within 2x ' + sp.within_2x_pct + '%';
-      var before = 'full ' + sp.rmse_log_before_pruning + ' \u00b7 ' + sp.median_ape_pct_before_pruning + '% \u00b7 ' + sp.within_2x_pct_before_pruning + '%';
-      return cell(label, sp.rmse_log, after + '<br><span class="dim">unpruned: ' + before + '</span>', '');
+      var n = ' (n=' + sp.holdout_rows + ')';
+      var after = 'pruned RMSE log ' + sp.rmse_log + ' \u00b7 med APE ' + sp.median_ape_pct + '% \u00b7 within 2x ' + sp.within_2x_pct + '%' + n;
+      var before = 'full (n=' + sp.holdout_rows + ') ' + sp.rmse_log_before_pruning + ' \u00b7 ' + sp.median_ape_pct_before_pruning + '% \u00b7 ' + sp.within_2x_pct_before_pruning + '%';
+      var plain = 'plain (n=' + sp.holdout_rows + ') ' + sp.plain_rmse_log + ' \u00b7 ' + sp.plain_median_ape_pct + '% \u00b7 ' + sp.plain_within_2x_pct + '%';
+      return cell(label, sp.rmse_log + ' / ' + sp.holdout_rows + ' rows', after + '<br><span class="dim">unpruned: ' + before + '<br>' + plain + '</span>', '');
+    }
+    // The board is judged by ORDER, so the head-line rank number is the Spearman of the
+    // candidate the order comes from, shown with the sample it was measured over.
+    function rankCell() {
+      var ro = M.board_rank_objective, c = ro.chosen === 'rank' ? ro.rank : ro.least_squares;
+      var lbl = ro.chosen === 'rank' ? 'Rank \u03c1 (rank cand.)' : 'Rank \u03c1 (least sq.)';
+      var sub = 'chosen: ' + (ro.chosen === 'rank' ? 'rank grid' : 'least squares') + ' \u00b7 LS ' + ro.least_squares.spearman
+        + ' vs rank ' + ro.rank.spearman + ' on n=' + ro.sample_rows + ' \u00b7 inversions ' + ro.least_squares.inversions + ' vs ' + ro.rank.inversions;
+      return cell(lbl, c.spearman + ' / ' + ro.sample_rows + ' rows', sub, 'acc');
     }
     return '<div class="stats">' +
       cell('Rows on board', M.rows, M.trading_rows + ' trading \u00b7 ' + pre + ' pre-token', '') +
       cell('Watchlist covered', M.watchlist_covered + '/' + M.watchlist_size, 'floor ' + usd(M.floor_usd), 'acc') +
+      rankCell() +
       splitCell('Held-out err A', s[0]) +
       splitCell('Held-out err B', s[1]) +
       cell('Top implied', usd(hi.implied_value_usd), hi.name, 'acc') +
@@ -270,7 +284,16 @@
 
   function rep(rows) {
     var r = M.reproduce.map(function (c) { return '<code>' + esc(c) + '</code>'; }).join('<br>');
-    return '<div class="rep"><b>Reproduce every number above:</b><br>' + r + '<br>Formula source: lib/model.ts, impliedValue(). Fitted terms (' + M.terms.length + ' of ' + M.candidate_terms.length + ' candidates, kept only if they improved the held-out median APE): ' + termText() + '.</div>';
+    var ro = M.board_rank_objective;
+    var rank = 'Because the board is scored by head-to-head ORDER, the coefficients the order is built from are chosen on order, not on squared error. '
+      + 'Chosen candidate: <b>' + (ro.chosen === 'rank' ? 'rank (Spearman-maximising grid)' : 'least squares (ridge)') + '</b>. '
+      + 'On the ' + ro.sample_rows + ' trading rows that carry a real market cap: least squares Spearman ' + ro.least_squares.spearman
+      + ' (95% band ' + ro.least_squares.spearman_ci_low + ' to ' + ro.least_squares.spearman_ci_high + '), ' + ro.least_squares.inversions + ' inversions; '
+      + 'rank candidate Spearman ' + ro.rank.spearman + ' (95% band ' + ro.rank.spearman_ci_low + ' to ' + ro.rank.spearman_ci_high + '), ' + ro.rank.inversions + ' inversions. '
+      + 'Rank candidate strictly better on both: ' + (ro.rank_strictly_better ? 'true' : 'false') + '. '
+      + 'TVL exponent ' + ro.exponent + ' (grid 0.4..1.6 step 0.05, ties to the exponent nearer 1.0).';
+    return '<div class="rep"><b>Reproduce every number above:</b><br>' + r + '<br>' + rank
+      + '<br>Formula source: lib/model.ts, impliedValue(). Fitted terms (' + M.terms.length + ' of ' + M.candidate_terms.length + ' candidates, kept only if they improved the held-out median APE): ' + termText() + '.</div>';
   }
 
   /* ---------- shell ---------- */

@@ -22,8 +22,9 @@ import { buildDossier } from './vendor/makefun-board.ts';
 import {
   MODEL_VERSION, hasNoToken, isOwnTokenCandidate, ageDays, buildModel, anyCollinearKept, baseValue, impliedValue,
   horizonMultiplier, tokenOdds, farmPlan, tvlBand, termContributions, fitRows, trainable, calibrationReport,
+  rankSample, chosenParams, spearman, inversionCount,
   type Protocol, type Snapshot, type ModelParams, type FarmPlan, type OddsResult, type HoldoutSplit, type PrunedModel,
-  type CalibrationReport,
+  type CalibrationReport, type RankReport,
 } from './lib/model.ts';
 
 // The module's own directory, so repository files resolve from the repo, not the cwd.
@@ -180,14 +181,26 @@ function termText(terms: string[], coefficients: number[]): string {
 
 /** The before/after held-out line for one split, so the pruning's effect and the ridge's effect are both visible on the page. */
 function splitLine(s: HoldoutSplit): string {
-  return s.name + ': ridge RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct
+  return s.name + ' (n=' + s.test_rows + ' held-out rows): ridge RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct
     + '%, within 2x ' + s.within_2x_pct + '% | plain (same terms) RMSE(log) ' + s.plain_rmse_log
     + ', median APE ' + s.plain_median_ape_pct + '%, within 2x ' + s.plain_within_2x_pct
     + '% | full candidate ridge RMSE(log) ' + s.rmse_log_before_pruning
     + ', median APE ' + s.median_ape_pct_before_pruning + '%, within 2x ' + s.within_2x_pct_before_pruning + '%';
 }
 
-function judgeLine(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], pruned: PrunedModel, collinear: boolean, cal: CalibrationReport): string {
+/** The page's rank line: the board is scored by head-to-head ORDER, so the coefficients the
+ *  order is built from are chosen on order, not squared error. Both candidates are reported
+ *  with their Spearman, its 95% band, and their inversion count, all over the stated sample. */
+function rankLine(r: RankReport): string {
+  return 'Rank objective (the board is scored by head-to-head ORDER, so the coefficients the order is built from are chosen on order, not squared error): '
+    + 'chosen candidate ' + (r.chosen === 'rank' ? 'RANK (Spearman-maximising TVL-exponent grid)' : 'LEAST SQUARES (ridge, log-space squared error)')
+    + '; least squares Spearman rho ' + r.least_squares.spearman + ' (95% band ' + r.least_squares.spearman_ci_low + ' to ' + r.least_squares.spearman_ci_high
+    + '), ' + r.least_squares.inversions + ' inversions; rank candidate Spearman rho ' + r.rank.spearman + ' (95% band ' + r.rank.spearman_ci_low + ' to ' + r.rank.spearman_ci_high
+    + '), ' + r.rank.inversions + ' inversions; rank candidate strictly better on BOTH: ' + (r.rank_strictly_better ? 'true' : 'false')
+    + '. Sample: ' + r.sample_rows + ' trading rows that carry a real market cap (' + r.sample_rule + '); chosen = ' + r.chosen + '. ' + r.note;
+}
+
+function judgeLine(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], pruned: PrunedModel, collinear: boolean, cal: CalibrationReport, rankRep: RankReport): string {
   const pre = rows.filter((r) => r.token_status === 'pre-token').length;
   const trading = rows.length - pre;
   return 'Judge: one formula ranks every row -- implied = exp(' + B.formula.replace(/^implied = exp\(/, '').replace(/\) \* horizon$/, '')
@@ -200,10 +213,11 @@ function judgeLine(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: Hol
     + ' folded into cat:other). Kept terms and coefficients: ' + termText(B.terms, B.coefficients) + '. '
     + splits.map(splitLine).join('; ') + '. No two kept columns are collinear over the fit set: ' + (collinear ? 'FALSE' : 'true') + '. '
     + 'Watchlist coverage ' + rows.filter((r) => r.on_watchlist).length + '/' + snap.watchlist.length
-    + '. Rows ' + rows.length + ' (' + trading + ' trading, ' + pre + ' pre-token), ' + snap.protocols.length + ' protocols read, no network.';
+    + '. Rows ' + rows.length + ' (' + trading + ' trading, ' + pre + ' pre-token), ' + snap.protocols.length + ' protocols read, no network. '
+    + rankLine(rankRep);
 }
 
-function dataJs(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], pruned: PrunedModel, collinear: boolean, calibration: CalibrationReport): string {
+function dataJs(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: HoldoutSplit[], pruned: PrunedModel, collinear: boolean, calibration: CalibrationReport, rankRep: RankReport): string {
   const meta = {
     model: MODEL_VERSION, as_of: snap.as_of, source: provenance(snap.source), floor_usd: snap.floor_usd,
     watchlist_size: snap.watchlist.length, watchlist_covered: rows.filter((r) => r.on_watchlist).length,
@@ -211,6 +225,11 @@ function dataJs(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: Holdou
     trading_rows: rows.filter((r) => r.token_status === 'trading').length,
     pre_token_rows: rows.filter((r) => r.token_status === 'pre-token').length,
     params: B, fit_params: B, splits, pruned, terms: B.terms, coefficients: B.coefficients,
+    // The board's ORDER is chosen on rank agreement, so the page reads the judge line for it
+    // straight off this object: chosen exponent and why, both candidates' Spearman with its
+    // 95% band, both inversion counts, and the sample size every one of them is measured on.
+    board_rank_objective: rankRep,
+    chosen_candidate: rankRep.chosen,
     calibration,
     ridge_lambda: calibration.ridge_lambda,
     candidate_columns: calibration.candidate_columns,
@@ -223,7 +242,7 @@ function dataJs(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: Holdou
     largest_kept_category_coefficient_abs: calibration.largest_kept_category_coefficient_abs,
     candidates: pruned.candidates.slice(1), candidate_terms: pruned.candidates.slice(1),
     kept_terms_names: B.terms, any_collinear_kept: collinear,
-    judge_line: judgeLine(rows, snap, B, splits, pruned, collinear, calibration),
+    judge_line: judgeLine(rows, snap, B, splits, pruned, collinear, calibration, rankRep),
     reproduce: [
       'MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node /bot/main.ts',
       'MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output node /bot/main.ts --quiet',
@@ -250,11 +269,19 @@ function main(): void {
   const snap = JSON.parse(readFileSync(args.input, 'utf8')) as Snapshot;
 
   const trading = snap.protocols.filter((p) => !hasNoToken(p) && p.mcap_usd !== null && p.tvl_usd > 0);
-  const { B, pruned, splits } = buildModel(trading, snap.as_of);
+  const { B: lsB, pruned, splits } = buildModel(trading, snap.as_of);
+  // The board is scored by ORDER, so a second candidate is fitted on the order itself. The
+  // rank candidate searches a deterministic TVL-exponent grid, its intercept anchored so the
+  // predicted MEDIAN equals the observed MEDIAN over the sample, and is scored by Spearman.
+  // `chosenParams` swaps the board onto it only when it strictly beats least squares on BOTH
+  // Spearman and inversions; otherwise the least-squares fit stands, and the report says so.
+  const sample = rankSample(snap.protocols);
+  const shapeFeature = (p: Protocol) => Math.log(p.tvl_usd);
+  const { B, report: rankReportObj } = chosenParams(sample, snap.as_of, lsB, shapeFeature);
   const collinear = anyCollinearKept(trading, snap.as_of, pruned.terms);
   const calibration = calibrationReport(fitRows(trading.filter(trainable)), snap.as_of, pruned.candidates, pruned, B, splits);
   const rows = buildRows(snap, B, pruned);
-  const data = dataJs(rows, snap, B, splits, pruned, collinear, calibration);
+  const data = dataJs(rows, snap, B, splits, pruned, collinear, calibration, rankReportObj);
 
   const out = args.output;
   ensureDir(join(out, 'dashboard'));
@@ -275,11 +302,20 @@ function main(): void {
     cat_dexs_unpruned_coefficient: calibration.cat_dexs_unpruned_coefficient,
     largest_kept_category_coefficient_abs: calibration.largest_kept_category_coefficient_abs,
     splits,
+    // The board's ORDER is chosen on rank agreement, not squared error, so the parameters
+    // carry the judge line for it: the chosen exponent and why, both candidates' Spearman with
+    // its 95% band, both inversion counts, and the sample size all of it is measured on.
+    board_rank_objective: rankReportObj,
+    // The least-squares candidate stays readable beside the rank one: it is what the board
+    // falls back to and what the rank candidate is compared against.
+    least_squares_candidate: { params: lsB, spearman: rankReportObj.least_squares.spearman, inversions: rankReportObj.least_squares.inversions },
+    chosen_candidate: rankReportObj.chosen,
   };
   const board = {
     model: MODEL_VERSION, as_of: snap.as_of, params, terms: B.terms, coefficients: B.coefficients,
     candidate_terms: pruned.candidates.slice(1), prune_steps: pruned.steps, any_collinear_kept: collinear,
-    splits, calibration, watchlist_covered: rows.filter((r) => r.on_watchlist).length, rows,
+    splits, calibration, board_rank_objective: rankReportObj,
+    watchlist_covered: rows.filter((r) => r.on_watchlist).length, rows,
   };
   write(join(out, 'board.json'), JSON.stringify(board, null, 1));
   write(join(out, 'data.js'), data);
@@ -319,7 +355,10 @@ function main(): void {
     + (calibration.cat_dexs_has_indicator ? '' : ' (unpruned ridge coefficient ' + calibration.cat_dexs_unpruned_coefficient + ')'));
   log('pruned ' + B.terms.length + ' of ' + (pruned.candidates.length - 1) + ' candidate terms (tolerance ' + pruned.tolerance_pct + '%); kept: ' + B.terms.join(', '));
   log('any two kept columns collinear over the fit set: ' + (collinear ? 'TRUE' : 'false'));
-  for (const s of splits) log(s.name + ': ridge RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct + '%, within 2x ' + s.within_2x_pct + '% (plain same terms: RMSE(log) ' + s.plain_rmse_log + ', median APE ' + s.plain_median_ape_pct + '% | full candidate ridge: median APE ' + s.median_ape_pct_before_pruning + '%)');
+  for (const s of splits) log(s.name + ' (n=' + s.test_rows + ' held-out rows): ridge RMSE(log) ' + s.rmse_log + ', median APE ' + s.median_ape_pct + '%, within 2x ' + s.within_2x_pct + '% (plain same terms: RMSE(log) ' + s.plain_rmse_log + ', median APE ' + s.plain_median_ape_pct + '% | full candidate ridge: median APE ' + s.median_ape_pct_before_pruning + '%)');
+  log('rank objective: chosen ' + rankReportObj.chosen + '; LS rho ' + rankReportObj.least_squares.spearman + ' [' + rankReportObj.least_squares.spearman_ci_low + ',' + rankReportObj.least_squares.spearman_ci_high + '] inversions ' + rankReportObj.least_squares.inversions
+    + '; rank rho ' + rankReportObj.rank.spearman + ' [' + rankReportObj.rank.spearman_ci_low + ',' + rankReportObj.rank.spearman_ci_high + '] inversions ' + rankReportObj.rank.inversions
+    + '; exponent ' + rankReportObj.exponent + '; sample ' + rankReportObj.sample_rows + ' rows; strictly better: ' + rankReportObj.rank_strictly_better);
   log('wrote ' + join(out, 'dashboard', 'index.html') + ' and ' + join(out, 'data.js'));
 
   if (args.check) console.log(checkReport(rows, snap, B, splits, pruned, out, data, calibration));
