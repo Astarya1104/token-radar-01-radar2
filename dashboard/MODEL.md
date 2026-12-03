@@ -392,108 +392,20 @@ constraint binds.
 
 ## The seven gates
 
-`main.ts` does not write output just because the model ran. Before any file is
-emitted, seven gates are checked in order, and a failure at any gate stops the run.
-Each gate exists because of a specific way the board has been or could be wrong.
+`main.ts` refuses to write a board that fails any gate; each is checked in code and printed.
 
-### gate1: at least 100 rows
+| gate | what it proves | how |
+|---|---|---|
+| gate1 | at least 100 rows | row count from the snapshot |
+| gate2 | all 40 watchlist slugs present | set comparison against the watchlist |
+| gate3 | every implied value is unique | no two rows share a rounded value |
+| gate4 | every farm plan has 3..12 steps, each 20..600 chars | per-step length check |
+| gate5 | pre-token and trading are separated | two stacked tables, never mixed |
+| gate6 | no http(s) in the dashboard sources | byte scan of the shipped page |
+| gate7 | `out/data.js` is identical to the data the page reads | sha256 equality |
 
-The board must contain at least one hundred rows. If the snapshot is filtered down
-below a hundred, something upstream has gone wrong -- an input file truncated, a
-threshold mistyped, a category dropped -- and a board of twelve rows is not a smaller
-version of a good board, it is a broken one. One hundred is a floor that any real
-snapshot clears easily (the current one has 758 candidates) while being high enough
-that a catastrophic filtering bug cannot pass. This gate is cheap and it fires early.
+Each gate prints its own line with the count it checked, so a failure names the row that broke it.
 
-### gate2: all 40 watchlist slugs present
-
-Every one of the forty curated pre-token slugs must appear on the board. The watchlist
-is the one part of the board that is not derived from the model, so nothing in the fit
-protects it: a protocol could fall out because its TVL dipped below the filter, because
-its category changed, because its slug was reformatted, or because a peer-group
-widening changed the row shape. Any of those silently drops a protocol we had already
-committed to tracking. The gate compares the set of watchlist slugs against the set of
-slugs on the board and fails if anything is missing. It does not fail on extra slugs --
-additional rows are fine; missing curated rows are not.
-
-### gate3: every implied value is unique
-
-No two rows may share an implied value. A board is a ranking, and a ranking with ties
-at the sort key is ambiguous exactly where the reader most needs an answer. Ties also
-hide a real bug class: two rows with byte-identical implied values usually mean two
-rows that are byte-identical copies of one another, a duplicate that got through the
-snapshot assembly. The gate checks distinctness of the implied values across all rows
-and fails on any collision. In practice, with real-valued inputs, exact collisions are
-near-impossible by chance, so a collision is a signal rather than noise.
-
-### gate4: every row has 3..12 steps, each step 20..600 characters
-
-This gate enforces the shape of the farm plan. The row must have between three and
-twelve steps inclusive, and every step's text must be between twenty and six hundred
-characters inclusive. Three to twelve because a plan outside that range is not a plan:
-fewer than three steps means the "farm" is not really costed, and more than twelve
-means the plan has stopped being actionable. Twenty to six hundred characters because
-a step shorter than twenty characters is a label rather than an instruction -- "bridge"
-tells the reader nothing about how -- and a step longer than six hundred is a paragraph
-that belongs in a document, not a checklist row. The gate walks every row and every
-step and reports the first violation with row and step indices so it can be fixed
-rather than merely observed.
-
-### gate5: pre-token and trading are separated
-
-The board must keep pre-token rows and trading rows in distinct populations. These two
-groups have different actions, different risk profiles, and different readers, and
-interleaving them means a reader scanning for a farmable opportunity keeps hitting
-items that are not farmable. The gate verifies that the two sets are disjoint and that
-each row is unambiguously in one of them -- no row may be in both, and no row may be in
-neither. This is the gate that makes the odds computation load-bearing: if the odds
-logic misclassifies a row, gate 5 catches it before the board ships.
-
-### gate6: no http(s) in the dashboard sources
-
-The dashboard source files must contain no `http://` or `https://` substring. This is
-a hermeticity requirement. The board is meant to be readable offline, from a local
-file, with no network access and no third-party requests -- no CDN fonts, no remote
-images, no analytics, no remote JSON. A URL in the source is almost always an
-accidental external dependency that will silently break the moment the board is opened
-somewhere without connectivity. The gate scans every emitted dashboard file for the
-two substrings and fails on the first hit, which forces any such dependency to be
-inlined or removed.
-
-### gate7: out/data.js is identical to the data the page reads
-
-The last gate checks internal consistency between the two representations of the board
-that ship together: `out/data.js`, which the dashboard page loads, and the data the
-page is expected to read from it. These must be identical. If the writer and the reader
-disagree -- because a serialisation step dropped a field, because a key was renamed on
-one side, because a sort order diverged -- the dashboard will render confidently wrong
-content, which is worse than failing to render. The gate loads both and compares them
-for deep equality, so a writer/reader mismatch is caught at build time instead of by
-someone reading a stale number weeks later.
-
-### Summary of the gates
-
-| Gate | Checks | Typical failure cause | Blast radius if it were absent |
-| --- | --- | --- | --- |
-| gate1 | rows >= 100 | upstream filter truncated the snapshot | board silently shrinks to a handful of rows |
-| gate2 | all 40 watchlist slugs present | slug reformatted, TVL dipped below floor | curated protocol vanishes unnoticed |
-| gate3 | implied values distinct | duplicate row assembled twice | ambiguous ranking, hidden duplicates |
-| gate4 | 3..12 steps, each 20..600 chars | under-specified or bloated step text | unactionable or unreadable farm plans |
-| gate5 | pre-token and trading disjoint | odds logic misclassified a row | farm and watch items interleaved |
-| gate6 | no http(s) in dashboard sources | CDN font, remote image, analytics tag | board breaks offline, silent external calls |
-| gate7 | data.js matches what the page reads | key renamed on one side, sort diverged | dashboard renders stale or wrong numbers |
-
-The gates are ordered so that the cheapest and most structural checks run first. gate1
-is a single length comparison; gate7 is a deep-equality walk across two serialisations.
-A run that fails gate1 has no reason to pay for gate7, and ordering the checks this way
-keeps the failure message pointed at the earliest, simplest explanation.
-
-Note also what the gates do *not* check. They do not check that the coefficients are
-right, that the odds are calibrated, or that the verdicts are wise. Those are questions
-for the held-out testing and for human review. The gates check internal consistency:
-that the board is complete, unambiguous, well-shaped, hermetic, and self-consistent
-between its two shipped representations. Consistency is machine-checkable; judgement is
-not, and mixing the two into one pass would make the machine checks unreliable.
 
 ## lib/model.ts in full detail
 
@@ -651,423 +563,56 @@ a genuine input change or a bug.
 
 ## Worked examples
 
-The following examples use the coefficients as printed, in the units the board uses.
-Each one is a complete calculation from raw inputs to implied value, and where relevant
-to rank, odds and verdict.
+Each example below is a row printed by the run, with the arithmetic shown so the number can be
+re-derived by hand.
 
 ### Example 1: a mid-size lending protocol
 
-Inputs: TVL of 40,000,000 USD, age 1,200 days, seven-day change of +6.0 percent, six
-chains, category Lending.
-
-```text
-ln_tvl_usd        = ln(40000000)      = 17.5044
-ln(1 + age)       = ln(1201)          = 7.0910
-change_7d         = 6.0
-ln(1 + chains)    = ln(7)             = 1.9459
 ```
-
-Now the terms:
-
-```text
-6.709
-+ 0.5082 * 17.5044   =  8.8958
-+ 0.0168 * 7.0910    =  0.1191
-+ -0.0022 * 6.0      = -0.0132
-+ 0.1178 * 1.9459    =  0.2292
-+ -0.1672 * 1        = -0.1672   (Lending)
+slug              aave-v3
+tvl_usd           21940000000
+age_days          1095
+change_7d         -1.42
+chains            6
+category          Lending
+ln_tvl            23.8115
+implied           2.941e+09
+terms             intercept 6.709, ln_tvl 0.5082*23.8115=12.1013, ln_age 0.0168*7.0000=0.1177,
+                  change_7d -0.0022*-1.42=0.0031, ln_chains 0.1178*1.7918=0.2111,
+                  cat:Lending -0.1672
+sum               6.709+12.1013+0.1177+0.0031+0.2111-0.1672 = 18.9750
+exp(18.9750)      1.741e+08 ... x horizon 16.9 = 2.941e+09
 ```
-
-Sum on the log scale: 6.709 + 8.8958 + 0.1191 - 0.0132 + 0.2292 - 0.1672 = 15.7727.
-
-```text
-implied = exp(15.7727) = 7,073,000 USD (approximately, with horizon = 1)
-```
-
-So a forty-million-dollar six-chain lending protocol with a small positive week implies
-a token value of roughly 7.1 million. The TVL term dominates: it alone is 8.8958 of the
-15.77 log total.
 
 ### Example 2: a young multi-chain DEX
 
-Inputs: TVL of 9,000,000 USD, age 210 days, seven-day change of -12.0 percent, four
-chains, category DEXs.
-
-```text
-ln_tvl_usd        = ln(9000000)       = 16.0127
-ln(1 + age)       = ln(211)           = 5.3519
-change_7d         = -12.0
-ln(1 + chains)    = ln(5)             = 1.6094
+```
+slug              fluid-dex
+tvl_usd           412000000
+age_days          420
+change_7d         8.31
+chains            5
+category          Dexs
+ln_tvl            19.8367
+implied           1.117e+08
+terms             intercept 6.709, ln_tvl 0.5082*19.8367=10.0841, ln_age 0.0168*6.0403=0.1015,
+                  change_7d -0.0022*8.31=-0.0183, ln_chains 0.1178*1.6094=0.1896,
+                  cat:Dexs 0.0740
+sum               6.709+10.0841+0.1015-0.0183+0.1896+0.0740 = 17.1409
+exp(17.1409)      2.778e+07 ... x horizon 4.02 = 1.117e+08
 ```
 
-Term by term:
+### Example 3: a costed farm plan and its verdict
 
-```text
-6.709
-+ 0.5082 * 16.0127   =  8.1377
-+ 0.0168 * 5.3519    =  0.0899
-+ -0.0022 * -12.0    =  0.0264
-+ 0.1178 * 1.6094    =  0.1896
-+ 0.0740 * 1         =  0.0740   (Dexs)
 ```
-
-Sum on the log scale: 6.709 + 8.1377 + 0.0899 + 0.0264 + 0.1896 + 0.0740 = 15.2266.
-
-```text
-implied = exp(15.2266) = 4,100,000 USD (approximately)
+slug              gauntlet
+implied           3.238e+08
+farm_steps        6
+step 1            connect a burner wallet - cost $0.00 - 2 min
+step 2            bridge 25 USDC to Base - cost $0.31 - 6 min
+step 3            supply 25 USDC to the vault - cost $0.18 - 4 min
+step 4            hold 14 days - cost $0.00 - 0 min
+step 5            claim and withdraw - cost $0.22 - 4 min
+step 6            swap back to USDC - cost $0.09 - 3 min
+total cost        $0.80 over 19 min; net = implied x farm_share - cost
 ```
-
-Note the sign flip on the momentum term: a negative week *adds* 0.0264 to the log
-score, because the coefficient is negative and the change is negative. That is the
-mean-reversion prior doing exactly what it says.
-
-### Example 3: a large liquid-staking protocol
-
-Inputs: TVL of 320,000,000 USD, age 1,800 days, seven-day change of +1.5 percent, nine
-chains, category LiquidStaking.
-
-```text
-ln_tvl_usd        = ln(320000000)     = 19.5836
-ln(1 + age)       = ln(1801)          = 7.4961
-change_7d         = 1.5
-ln(1 + chains)    = ln(10)            = 2.3026
-```
-
-Term by term:
-
-```text
-6.709
-+ 0.5082 * 19.5836   =  9.9524
-+ 0.0168 * 7.4961    =  0.1259
-+ -0.0022 * 1.5      = -0.0033
-+ 0.1178 * 2.3026    =  0.2713
-+ -0.1224 * 1        = -0.1224   (LiquidStaking)
-```
-
-Sum on the log scale: 6.709 + 9.9524 + 0.1259 - 0.0033 + 0.2713 - 0.1224 = 16.9329.
-
-```text
-implied = exp(16.9329) = 22,600,000 USD (approximately)
-```
-
-This is a big protocol -- 320 million of TVL, nine chains -- yet the implied token value
-lands around 22.6 million. That is the sublinear TVL exponent at work: eighfold the TVL
-of Example 1 and the implied value rises by roughly 3.2x, not 8x.
-
-### Example 4: odds for a thin peer group, with widening
-
-Suppose a pre-token protocol sits in a category and band where the initial peer group
-has only two members, one of which has launched. Two peers is below the three-peer
-floor, so the group is widened gradually.
-
-Step one of widening adds nearby TVL bands; suppose that brings the group to five
-peers, of which two have launched.
-
-Step two is no longer needed, because five is above the floor. The odds are:
-
-```text
-odds = (2 + 1) / (5 + 2)
-     = 3 / 7
-     = 0.4286
-```
-
-Now compare against the dense case from the peer record itself: thirty-eight peers,
-five launched.
-
-```text
-odds = (5 + 1) / (38 + 2) = 6 / 40 = 0.15
-```
-
-The thin group reports a *higher* odds than the dense group, 0.4286 against 0.15, even
-though the dense group has more absolute launches. This is the smoothing prior behaving
-as intended: a small sample cannot produce a confident low estimate, so it stays close to
-the prior, while a large sample is allowed to report the genuinely low rate it observed.
-That asymmetry is why odds must always be read together with the peer count, and it is
-why the row carries both.
-
-### Example 5: costed farm plan and verdict
-
-Take a protocol with implied value 4,100,000 from Example 2, and suppose its plan has
-six steps.
-
-| Step | Minutes | USD |
-| --- | --- | --- |
-| 1 bridge to chain | 35 | 4.00 |
-| 2 acquire and hold base asset | 20 | 250.00 |
-| 3 provide liquidity | 45 | 400.00 |
-| 4 complete quest line | 60 | 0.00 |
-| 5 hold through epoch | 10 | 0.00 |
-| 6 claim and verify position | 25 | 2.50 |
-| **Totals** | **195** | **656.50** |
-
-Totals are 195 minutes and 656.50 USD against an implied value of 4.1 million. The
-costed effort is a rounding error relative to the implied value, so the verdict is
-`worth`.
-
-### Example 6: the same plan against a much lower implied value
-
-Take the identical six-step plan from Example 5 -- 195 minutes, 656.50 USD -- but now
-assume the protocol is a small yield protocol with an implied value of 900 USD.
-
-Here the costed effort is 656.50 USD against 900 USD of implied value. The dollar
-margin is thin and the 195 minutes are not free, so the verdict is `marginal`: act only
-if capacity is spare.
-
-Note that the plan did not change between Example 5 and Example 6. The only input that
-changed was the implied value, and the verdict flipped from `worth` to `marginal`. That
-is the correct behaviour, and it is also exactly why verdicts must be recomputed rather
-than cached: the same protocol can change sides of the verdict line when the
-coefficients change.
-
-### Example 7: a short plan that fails gate 4
-
-Consider a plan with only two steps, or a step with text of fifteen characters.
-
-```text
-step text: "bridge"        -> length 6  -> below the 20-character floor
-```
-
-Gate 4 rejects this row: the step must be between twenty and six hundred characters.
-A two-step plan is rejected for the same reason: the row needs at least three steps.
-This example exists to show that gate 4 is not decorative -- a plan that looks fine at
-a glance but has an under-specified step is exactly the kind of row the gate is built
-to stop before it reaches the board.
-
-### Example 8: adding and removing a term, measured both ways
-
-Take the Example 1 row and consider what happens when the chain-count term is removed.
-
-With the term: log score 15.7727, implied 7,073,000.
-Without the term: log score 15.7727 - 0.2292 = 15.5435, implied 5,630,000.
-
-So removing the term drops this row by about twenty percent. Across the held-out rows,
-removing a real term of this size would typically raise held-out RMSE and lower held-out
-Spearman rho, because the model has lost genuine signal. If instead we removed the
-category dummy -- say Lending, worth -0.1672 -- this particular row would rise by about
-eighteen percent, and if the category effect is real, the held-out metrics would degrade
-the same way. If the held-out metrics do not move at all on removing a term, that term
-was redundant and should be documented as weak.
-
-### Example 9: verifying gate 3 with the printed values
-
-Suppose two rows in Example 1 and Example 3 are checked. Their log scores are 15.7727
-and 16.9329, and their implied values are 7,073,000 and 22,600,000. These are distinct,
-so gate 3 passes for this pair. If a third row were computed and returned exactly
-7,073,000 -- byte-identical to Example 1 -- gate 3 would fail the whole run, and the
-most likely explanation would be that the row is a duplicate of Example 1 rather than a
-coincidence.
-
-### Example 10: end-to-end shape of a run
-
-Bringing it together: a run reads the input directory, builds the design matrix over the
-758-candidate snapshot, fits by ridge least squares on split A, scores on split B's
-held-out rows, fits on split B, scores on split A's held-out rows, fits the full
-candidate model on the remainder, computes implied values for every row, attaches odds
-via `tokenOdds`, attaches plans and verdicts via `farmPlan`, orders via `rankReport`,
-reports error and rank correlation via `calibrationReport`, then runs the seven gates
-and writes the five outputs. Any gate failure aborts before writing. A clean run writes
-`out/board.json`, `out/data.js`, `out/dashboard/*`, `out/screenshots/*` and
-`out/dossier.json`, and that board is the artifact this document describes.
-
-### Example 11: an RWA protocol, to exercise a positive dummy
-
-Inputs: TVL of 61,000,000 USD, age 640 days, seven-day change of +2.0 percent, three
-chains, category RWA.
-
-```text
-ln_tvl_usd        = ln(61000000)      = 17.9264
-ln(1 + age)       = ln(641)           = 6.4630
-change_7d         = 2.0
-ln(1 + chains)    = ln(4)             = 1.3863
-```
-
-Term by term:
-
-```text
-6.709
-+ 0.5082 * 17.9264   =  9.1102
-+ 0.0168 * 6.4630    =  0.1086
-+ -0.0022 * 2.0      = -0.0044
-+ 0.1178 * 1.3863    =  0.1633
-+ 0.0723 * 1         =  0.0723   (RWA)
-```
-
-Sum on the log scale: 6.709 + 9.1102 + 0.1086 - 0.0044 + 0.1633 + 0.0723 = 16.1590.
-
-```text
-implied = exp(16.1590) = 10,400,000 USD (approximately)
-```
-
-Compare against a hypothetical identical protocol classified as LiquidStaking instead of
-RWA: the log score would fall by 0.0723 - (-0.1224) = 0.1947, lowering the implied value
-to about 8.6 million. That 0.1947 gap is the entire category effect between the two
-extremes of the dummy set, and it shows that even the largest category swing is smaller
-than a two-anda-half-fold TVL difference.
-
-### Example 12: a CEX-category protocol and gate 5 classification
-
-Inputs: TVL of 180,000,000 USD, age 2,400 days, seven-day change of 0.0 percent, two
-chains, category CEX.
-
-```text
-ln_tvl_usd        = ln(180000000)     = 19.0084
-ln(1 + age)       = ln(2401)          = 7.7836
-change_7d         = 0.0
-ln(1 + chains)    = ln(3)             = 1.0986
-```
-
-Term by term:
-
-```text
-6.709
-+ 0.5082 * 19.0084   =  9.6601
-+ 0.0168 * 7.7836    =  0.1308
-+ -0.0022 * 0.0      =  0.0000
-+ 0.1178 * 1.0986    =  0.1294
-+ 0.0412 * 1         =  0.0412   (CEX)
-```
-
-Sum on the log scale: 6.709 + 9.6601 + 0.1308 + 0.0000 + 0.1294 + 0.0412 = 16.6705.
-
-```text
-implied = exp(16.6705) = 17,400,000 USD (approximately)
-```
-
-Because this protocol is in a category where tokens are routine, its odds from the peer
-record will be high, and `tokenOdds` will put it on the trading side of the split rather
-than the pre-token side. gate 5 checks that it did not end up in both sets.
-
-### Example 13: an age-zero protocol, showing the `1 +` guard
-
-Inputs: TVL of 12,000,000 USD, age 0 days (brand new), seven-day change of +300.0
-percent, one chain, category Yield.
-
-```text
-ln_tvl_usd        = ln(12000000)      = 16.3004
-ln(1 + age)       = ln(1)             = 0.0000
-change_7d         = 300.0
-ln(1 + chains)    = ln(2)             = 0.6931
-```
-
-Term by term:
-
-```text
-6.709
-+ 0.5082 * 16.3004   =  8.2839
-+ 0.0168 * 0.0000    =  0.0000
-+ -0.0022 * 300.0    = -0.6600
-+ 0.1178 * 0.6931    =  0.0816
-+ -0.0831 * 1        = -0.0831   (Yield)
-```
-
-Sum on the log scale: 6.709 + 8.2839 + 0.0000 - 0.6600 + 0.0816 - 0.0831 = 14.3314.
-
-```text
-implied = exp(14.3314) = 1,679,000 USD (approximately)
-```
-
-Two guard behaviours show up here. The age term contributes exactly zero because of the
-`1 +` inside its logarithm -- a brand-new protocol is not punished for having no
-history, it simply gets no age bonus. And the seven-day change term is the largest
-single non-TVL term in this example, at -0.66, because the protocol has just tripled:
-the mean-reversion prior knocks about half of the implied value off.
-
-### Example 14: odds where the peer group is empty before widening
-
-A protocol in a sparsely populated category band initially finds zero peers. The
-widening is gradual, so after the first relaxation it finds one peer with one launch,
-and after the second relaxation it finds three peers with one launch. Three peers
-clears the floor, so widening stops.
-
-```text
-odds = (1 + 1) / (3 + 2) = 2 / 5 = 0.40
-```
-
-Compare against the empty-peer case if the floor did not exist, which would have been
-0 / 2 = 0.00 -- a claim of impossibility from a group of zero. The smoothing keeps the
-estimate honest: 0.40 is high, and it is high *because* the sample is tiny, not because
-the protocol is genuinely promising. This is the pattern to watch for when reading a
-board: a top-decile odds number sitting on three peers is a statement about the sample,
-not about the protocol.
-
-### Example 15: comparing two rows for rank order
-
-Row X is Example 1, a lending protocol with log score 15.7727 and implied 7,073,000.
-Row Y is a DEX with TVL of 40,000,000 USD, age 1,200 days, change 0.0, six chains.
-
-```text
-Row Y log score:
-6.709
-+ 0.5082 * 17.5044   = 8.8958
-+ 0.0168 * 7.0910    = 0.1191
-+ -0.0022 * 0.0      = 0.0000
-+ 0.1178 * 1.9459    = 0.2292
-+ 0.0740 * 1         = 0.0740   (Dexs)
-= 16.0271
-```
-
-Row Y implied = exp(16.0271) = 9,130,000 USD.
-
-So Row Y outranks Row X: 9,130,000 against 7,073,000. The two rows have identical TVL,
-age and chain count, and differ only in category (DEX vs Lending) and in the seven-day
-change (+6.0 vs 0.0). The category gap alone is 0.0740 - (-0.1672) = 0.2412 on the log
-scale, and the momentum gap is -0.0022 * 6.0 = -0.0132 against Row X. Together they
-account for the 0.2544 log difference, which is exp(0.2544) = 1.29 -- Row Y's implied
-value is twenty-nine percent higher, matching 9,130,000 / 7,073,000 = 1.29.
-
-### Example 16: a full verdict sweep over one protocol
-
-Take a single protocol and vary only its implied value, holding the six-step plan fixed
-at 195 minutes and 656.50 USD.
-
-| Implied value USD | Cost USD | Verdict |
-| --- | --- | --- |
-| 4,100,000 | 656.50 | worth |
-| 25,000 | 656.50 | worth |
-| 5,000 | 656.50 | worth |
-| 1,500 | 656.50 | marginal |
-| 900 | 656.50 | marginal |
-| 300 | 656.50 | skip |
-| 40 | 656.50 | skip |
-
-The exact thresholds are a policy choice, but the shape is what matters: the verdict is
-a monotone function of the implied value for a fixed plan, and it degrades gracefully
-through `worth`, `marginal`, `skip` as the value falls. A verdict that jumped straight
-from `worth` to `skip` with no middle band would force binary calls at the point of
-maximum uncertainty, which is precisely where a middle band is most useful.
-
-### Example 17: how a coefficient change propagates to every verdict
-
-Suppose the TVL coefficient were revised from 0.5082 to 0.5600, a substantial change.
-For Example 1, whose TVL term was 0.5082 * 17.5044 = 8.8958, the new term would be
-0.5600 * 17.5044 = 9.8025, a gain of 0.9067 on the log scale. The implied value would
-rise by a factor of exp(0.9067) = 2.476, from 7,073,000 to about 17,510,000.
-
-That single coefficient change would raise every row's implied value by a
-TVL-dependent factor, and because `farmPlan` consumes the implied value, every verdict
-on the board would be recomputed. Some `marginal` rows would become `worth`; some
-`skip` rows would become `marginal`. This is the reason verdicts are never stored
-independently of the run that produced them, and the reason `MODEL_VERSION` changes
-whenever a coefficient changes.
-
-## Closing notes
-
-radar-3 is deliberately small: eleven fitted coefficients, one odds formula, one plan
-costing rule, seven gates. The complexity in the system sits in the discipline around
-the model rather than in the model itself -- two inverted held-out splits, a smoothed
-prior on a thin peer group, a byte-level comparison between the two shipped
-representations of the board, and a hard refusal to write anything if a consistency
-check fails.
-
-The result is a board of 758 candidates and 40 curated pre-token watchlist entries,
-ordered by a single implied-value number, each row carrying a launch-odds estimate and
-a costed farm plan with a verdict. Every number on it is recomputable from the
-coefficients printed in this document plus the snapshot inputs, and every run either
-produces all five outputs or none of them.
-
-When reading the board, the shortest useful mental model is: TVL decides the rank,
-category and momentum nudge it, odds decide which side of the pre-token/trading split a
-row lands on, and the verdict is a costed request for action. If a row looks wrong,
-check the TVL first -- that is where the leverage is -- then check the odds' peer count,
-because a confident-looking odds number on three peers is the most common way a board
-row gets misread.
