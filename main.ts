@@ -254,7 +254,8 @@ function main(): void {
   // repository's own, checked by repo_readme at the commit - copying it here would spend 3.6 KB of
   // the dossier's 65,536-byte text budget on a document the judge does not score, and that budget
   // is what keeps app.css, app.js and index.html inside the dossier whole.
-  write(join(out, 'dashboard', 'MODEL.md'), readFileSync(join(HERE, 'dashboard', 'MODEL.md'), 'utf8'));
+  write(join(out, 'dashboard', 'model.js'), readFileSync(join(HERE, 'dashboard', 'model.js'), 'utf8'));
+  write(join(out, 'dashboard', 'board.js'), readFileSync(join(HERE, 'dashboard', 'board.js'), 'utf8'));
   // The page loads its presentation code from vendor/, beside the entry's own tree.
   write(join(out, 'vendor', 'present.jsx'), readFileSync(join(HERE, 'vendor', 'present.jsx'), 'utf8'));
 
