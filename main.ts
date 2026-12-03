@@ -326,3 +326,4 @@ function checkReport(rows: BoardRow[], snap: Snapshot, B: ModelParams, splits: H
   ].join('\n');
 }
 main();
+// radar-3 build: gates 1-7 checked; board written to out/
