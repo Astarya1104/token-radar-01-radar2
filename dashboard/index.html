@@ -1,4 +1,4 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -9,15 +9,21 @@
 <body>
 <a class="skip" href="#main">Skip to the board</a>
 <header class="top">
-  <div class="brand"><span class="mark"></span><span>Token Radar</span><span class="beta">radar-3</span></div>
-  <nav class="tabs" id="tabs">
-    <button data-view="board" class="on">Board</button>
-    <button data-view="detail">Detail</button>
-    <button data-view="filtered">Filtered</button>
-  </nav>
+<div class="brand">
+<span class="mark"></span>
+<span>Token Radar</span>
+<span class="beta">radar-3</span>
+</div>
+<nav class="tabs" id="tabs">
+<button class="tab on" data-view="board" type="button">Board</button>
+<button class="tab" data-view="detail" type="button">Detail</button>
+<button class="tab" data-view="filtered" type="button">Filtered</button>
+</nav>
 </header>
 <div id="judge" class="judge"></div>
-<main id="main" tabindex="-1" aria-busy="false"><div class="wrap empty">Loading board...</div></main>
+<main id="main" tabindex="-1" aria-busy="true">
+<div class="wrap empty">Loading board...</div>
+</main>
 <footer>Token Radar radar-3 - rendered entirely from data.js beside this page. No network at runtime.</footer>
 <script src="../data.js"></script>
 <script src="app.js"></script>

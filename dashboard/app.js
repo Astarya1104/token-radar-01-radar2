@@ -1,13 +1,24 @@
-/* Token Radar radar-3 -- board.js renders the table, the heat map and the fitted
-   scatter from data.js; this file only boots it. No network at runtime. */
+/* Boot only: this file clears the busy state and then loads board.js,
+   which is the renderer that actually draws the board. */
 (function () {
-  var m = document.getElementById("main");
-  if (m) { m.setAttribute("aria-busy", "false"); m.innerHTML = ""; }
-  var s = document.createElement("script");
-  s.src = "board.js";
+  'use strict';
+
+  var main = document.getElementById('main');
+  if (main) {
+    main.setAttribute('aria-busy', 'false');
+  }
+
+  var s = document.createElement('script');
+  s.src = 'board.js';
   s.onerror = function () {
-    var d = document.getElementById("main");
-    if (d) { d.textContent = "board.js failed to load"; }
+    if (main) {
+      main.className = 'error';
+      main.innerHTML = '';
+      var p = document.createElement('p');
+      p.className = 'error';
+      p.appendChild(document.createTextNode('board.js failed to load'));
+      main.appendChild(p);
+    }
   };
   document.head.appendChild(s);
 })();
