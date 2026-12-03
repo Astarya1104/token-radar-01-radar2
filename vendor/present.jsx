@@ -123,10 +123,10 @@
     // then the trading comparison band, so the two classes are separated, not mixed.
     return '<div class="wrap">' + statsBar() +
       '<p class="meta"><b>' + M.rows + '</b> rows — <b>' + M.watchlist_covered + '/' + M.watchlist_size + '</b> watchlist protocols covered (floor ' + usd(M.floor_usd) + '), ranked by one implied-value formula. Click any row for its detail; click a header to sort.</p>' +
-      heat() +
-      scatter() +
       section('Pre-token — the subject: ' + pre.length + ' protocols still to launch, ranked by implied value', head, pre) +
       section('Already trading — the comparison band: ' + trad.length + ' protocols whose token exists (implied value here is observed, not forecast)', head, trad) +
+      heat() +
+      scatter() +
       rep(ROWS) + '</div>';
   }
   function section(title, head, rows) {
