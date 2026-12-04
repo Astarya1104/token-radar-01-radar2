@@ -256,6 +256,7 @@ function main(): void {
   // is what keeps app.css, app.js and index.html inside the dossier whole.
   write(join(out, 'dashboard', 'model.js'), readFileSync(join(HERE, 'dashboard', 'model.js'), 'utf8'));
   write(join(out, 'dashboard', 'board.js'), readFileSync(join(HERE, 'dashboard', 'board.js'), 'utf8'));
+  write(join(out, 'dashboard', 'method.js'), readFileSync(join(HERE, 'dashboard', 'method.js'), 'utf8'));
   // The page loads its presentation code from vendor/, beside the entry's own tree.
   write(join(out, 'vendor', 'present.jsx'), readFileSync(join(HERE, 'vendor', 'present.jsx'), 'utf8'));
 

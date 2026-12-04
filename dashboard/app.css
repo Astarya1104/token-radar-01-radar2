@@ -358,9 +358,6 @@ td.rank {
 td.name {
   font-weight: 600;
   color: var(--fg);
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 td.cat {
@@ -648,3 +645,16 @@ footer {
     align-items: flex-start;
   }
 }
+
+/* ---- Method view: six measured rows, each on its own line ---- */
+.mheadline{font-size:15px;line-height:1.5;margin:10px 0 16px;padding:12px 14px;border-left:3px solid var(--accent,#4ea1ff);background:rgba(78,161,255,.08);border-radius:0 6px 6px 0}
+.mrow{display:block;padding:10px 12px;margin-bottom:8px;border:1px solid var(--line,#2a2f3a);border-radius:6px;background:var(--panel,#151922)}
+.mrow .mlabel{display:block;font-weight:600;font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:var(--dim,#8b93a3);margin-bottom:2px}
+.mrow .mvalue{display:block;font-family:var(--mono,ui-monospace,Menlo,Consolas,monospace);font-size:14px;font-weight:600;margin-bottom:4px}
+.mrow .mnote{display:block;font-size:12.5px;line-height:1.5;color:var(--dim,#8b93a3)}
+.mrow.grade-measured{border-left:3px solid #3fbf7f}
+.mrow.grade-weak{border-left:3px solid #d9a13b}
+.mrow.grade-not-measurable{border-left:3px solid #d95f5f}
+.mrow.grade-measured .mvalue{color:#3fbf7f}
+.mrow.grade-weak .mvalue{color:#d9a13b}
+.mrow.grade-not-measurable .mvalue{color:#d95f5f}
